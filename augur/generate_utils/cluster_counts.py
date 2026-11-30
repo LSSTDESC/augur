@@ -101,7 +101,7 @@ def setup_cluster_sacc_tracers_for_tjpcov(S, config):
     ClusterCountsSSC classes expect when calling load_from_sacc():
       - bin_z tracers with redshift bin edges
       - bin_richness tracers with log10(richness) bin edges
-      - survey tracer with total area in steradians
+      - survey tracer with total area in sq-deg
 
     When present, the covariance layer (:func:`augur.generate_utils.covariance.compute_covariance`)
     passes these tracers to TJPCov, which automatically computes shot noise and SSC
