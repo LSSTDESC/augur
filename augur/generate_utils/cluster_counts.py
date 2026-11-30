@@ -11,7 +11,7 @@ covariance (SSC). To enable TJPCov cluster covariance, the SACC file must have:
 
 1. **Redshift bin tracers**: bin_z_0, bin_z_1, ... with (z_min, z_max) edges
 2. **Richness/Lambda bin tracers**: bin_richness_0, ... with (log10(λ_min), log10(λ_max))
-3. **Survey metadata**: survey tracer with total area in steradians
+3. **Survey metadata**: survey tracer with total area in sq-deg
 4. **Data type**: sacc.standard_types.cluster_counts
 5. **Data points**: cluster counts in each (z_bin, richness_bin) combination
 
