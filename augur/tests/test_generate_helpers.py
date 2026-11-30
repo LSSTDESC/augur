@@ -44,6 +44,14 @@ def test_get_nz_class_unknown_raises():
         get_nz_class('__import__("os")')
 
 
+@pytest.mark.parametrize('nz_type', ['ZDist', ['ZDist']])
+def test_zdist_is_rejected(nz_type):
+    from augur.generate_utils.tracers import add_nz
+    cfg = {'Nz_type': nz_type, 'Nz_kwargs': {}}
+    with pytest.raises(NotImplementedError, match='future development'):
+        add_nz(cfg, 1, 'src', None, {})
+
+
 def test_get_tracers_unrecognized():
     with pytest.raises(NotImplementedError):
         _get_tracers('unknown_stat', (0, 1))
