@@ -507,3 +507,16 @@ class TestMultipleDataTypes:
         # The summary warning names the excluded pair and its data type.
         assert 'were excluded from the likelihood' in caplog.text
         assert "('src0', 'src0')" in caplog.text
+
+    def test_data_type_missing_from_config_is_excluded(self):
+        """Regression: firecrown reads every data type in the sacc, so a shear-only
+        config must exclude the density, GGL and real-space data too."""
+        S = _make_sacc_3x2pt()
+        S.add_theta_xi('galaxy_shear_xi_plus', 'src0', 'src0', np.array([2., 20., 200.]),
+                       np.zeros(3))
+        stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1], [0, 0]]}}
+        filters = _build_tp_filters_from_sacc(stat_cfg, S, _make_cosmo(), False)
+        assert len(_real_filters(filters)) == 2
+        excluded = _exclusion_filters(filters)
+        # 2 density + 1 GGL pairs above ell 1000, 1 xi+ pair above theta 200.
+        assert sorted(f.interval for f in excluded) == [(201.0, 202.0)] + [(1001.0, 1002.0)] * 3

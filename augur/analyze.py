@@ -780,7 +780,8 @@ class Analyze(object):
                     logger.info('Overwriting config-specified derivkit kwargs')
                     kwargs = kwargs
                 elif self.derivative_args != {}:
-                    kwargs = self.derivative_args
+                    # Copy to avoid losing dictionary when popping
+                    kwargs = dict(self.derivative_args)
                 else:
                     logger.info('Using default Augur derivkit kwargs')
                     kwargs = {'method': 'adaptive',

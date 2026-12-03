@@ -35,6 +35,7 @@ except ImportError:
         from firecrown.likelihood.cmb import CMBConvergence
 from firecrown.likelihood.two_point import TwoPoint
 from firecrown.likelihood.gaussian import ConstGaussian
+from firecrown.metadata_types import MEASURED_TYPE_STRING_MAP
 from firecrown.parameters import ParamsMap
 from augur.utils.config_io import _check_path_exists, parse_config
 from augur.utils.theory_utils import compute_new_theory_vector
@@ -93,9 +94,10 @@ def _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood):
     - the lower bound is floored at 0 (there is no lower scale cut here; see the
       note below).
 
-    Combinations present in the SACC but *not* listed in the config are excluded
-    from the likelihood via an out-of-range filter, so a pre-made SACC can carry
-    more data than a given analysis uses.
+    Combinations present in the SACC but *not* listed in the config -- including
+    every combination of a data type the config omits -- are excluded from the
+    likelihood via an out-of-range filter, so a pre-made SACC can carry more data
+    than a given analysis uses.
 
     Parameters
     ----------
@@ -174,30 +176,18 @@ def _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood):
                 create_twopoint_filter(key, tr1, tr2, cut_low=cut_low, cut_high=cut_high)
             )
 
-        config_tracer_pairs = set()
-        for c in config_stats:
-            t1, t2 = _get_tracers(key, c)
-            config_tracer_pairs.add((t1, t2))
-
+    # Firecrown reads every two-point data type in the SACC, so exclude each pair the
+    # config does not list -- including whole data types absent from the config.
+    for key in sorted(set(S.get_data_types()) & set(MEASURED_TYPE_STRING_MAP)):
+        config_tracer_pairs = {tuple(_get_tracers(key, c))
+                               for c in stat_cfg.get(key, {}).get('tracer_combs', [])}
         sacc_only = []
-        for comb in sacc_combs:
-            tr1, tr2 = comb
+        for tr1, tr2 in S.get_tracer_combinations(data_type=key):
             if (tr1, tr2) not in config_tracer_pairs and (tr2, tr1) not in config_tracer_pairs:
                 sacc_only.append((tr1, tr2))
-                logger.warning(
-                    'Tracer combination (%s, %s) for %s found in sacc but not in '
-                    'config; it will NOT be included in the likelihood.',
-                    tr1, tr2, key
-                )
-                ells_in_sacc, _ = S.get_ell_cl(key, tr1, tr2)
-                if len(ells_in_sacc) == 0:
-                    raise ValueError(
-                        f"No data points in the sacc for `{key}` with tracers "
-                        f"({tr1}, {tr2}). If the sacc stores this pair in the "
-                        "opposite order, reorder it -- sacc matches tracer pairs "
-                        "exactly."
-                    )
-                cut_high = float(ells_in_sacc[-1])
+                # 'ell' for harmonic data, 'theta' for real space.
+                cut_high = float(max(p.get_tag('ell', p.get_tag('theta'))
+                                     for p in S.get_data_points(key, (tr1, tr2))))
                 tp_filters.append(
                     create_twopoint_filter(key, tr1, tr2, cut_low=cut_high+1, cut_high=cut_high+2)
                 )
