@@ -27,7 +27,7 @@ conda install lsstdesc-augur -c conda-forge
 
 ### Via pip (after conda setup)
 
-If you already have `firecrown` (version newer than 1.14) installed via conda, you can install Augur with pip:
+If you already have `firecrown` (version 1.16.0 or newer) installed via conda, you can install Augur with pip:
 
 ```bash
 pip install .

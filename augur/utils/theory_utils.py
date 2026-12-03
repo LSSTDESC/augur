@@ -1,4 +1,4 @@
-from firecrown.parameters import ParamsMap
+from firecrown.updatable import ParamsMap
 import warnings
 
 

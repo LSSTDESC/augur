@@ -3,8 +3,7 @@ import numpy as np
 import pyccl as ccl
 import pytest
 from pyccl.neutrinos import NeutrinoMassSplits
-from firecrown.parameters import ParamsMap
-from firecrown.updatable import get_default_params_map
+from firecrown.updatable import ParamsMap, get_default_params_map
 
 from augur.utils import firecrown_interface as fci
 
@@ -181,3 +180,16 @@ def test_create_ccl_factory_rejects_conflicting_hmcode():
            'systematics': {'HMCode_logT_AGN': 8.0}}
     with pytest.raises(ValueError, match='under systematics'):
         fci._create_ccl_factory(cfg)
+
+
+def test_firecrown_floor(monkeypatch):
+    """augur refuses an older firecrown at import; the floor must match environment.yml."""
+    import importlib
+    import os
+    import firecrown
+    import augur
+    with open(os.path.join(os.path.dirname(augur.__file__), '..', 'environment.yml')) as f:
+        assert f'firecrown >= {augur.MIN_FIRECROWN}' in f.read()
+    monkeypatch.setattr(firecrown, '__version__', '1.15.0a1')
+    with pytest.raises(ImportError, match=f'needs firecrown >= {augur.MIN_FIRECROWN}'):
+        importlib.reload(augur)

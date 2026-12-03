@@ -4,8 +4,9 @@ import numpy as np
 import pyccl as ccl
 import sacc
 
-from firecrown.likelihood.two_point import TwoPoint
+from firecrown.likelihood import TwoPoint
 from augur.utils.firecrown_interface import create_twopoint_filter
+from augur.generate_utils.sacc_interface import add_data_points
 from augur.generate_utils.tracers import get_tracers
 from augur.generate_utils.scale_cuts import parse_combination_scale_cut
 from augur.utils.config_io import parse_array
@@ -118,6 +119,7 @@ def add_harmonic_two_point(config, S, sources, dndz, cosmo):
                 ells_here = ells
 
             # Bandpower windows
+            win = None
             if bandpower == 'tophat':
                 ells_aux = np.arange(0, np.max(ells_here) + 1)
                 wgt = np.zeros((len(ells_aux), len(ells_here)))
@@ -125,15 +127,11 @@ def add_harmonic_two_point(config, S, sources, dndz, cosmo):
                     in_win = (ells_aux > ell_edges[i]) & (ells_aux < ell_edges[i + 1])
                     wgt[in_win, i] = 1.0
                 win = sacc.BandpowerWindow(ells_aux, wgt)
-                S.add_ell_cl(key, tr1, tr2,
-                             ells_here, np.zeros(len(ells_here)), window=win)
             elif bandpower == 'namaster':
                 raise NotImplementedError(
                     "NaMaster bandpower windows not yet implemented in Augur generation."
                 )
-            else:
-                S.add_ell_cl(key, tr1, tr2,
-                             ells_here, np.zeros(len(ells_here)))
+            add_data_points(S, key, tr1, tr2, ells_here, np.zeros(len(ells_here)), window=win)
 
             stats.append(
                 TwoPoint(source0=sources[tr1], source1=sources[tr2],

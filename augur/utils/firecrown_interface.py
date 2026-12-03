@@ -1,14 +1,14 @@
 import numpy as np
 import pyccl as ccl
 
-from firecrown.modeling_tools import ModelingTools
 from firecrown.likelihood.factories import (
     DataSourceSacc,
     TwoPointExperiment,
     TwoPointFactory,
 )
 
-from firecrown.ccl_factory import (
+from firecrown.modeling_tools import (
+    ModelingTools,
     CCLFactory,
     CCLCreationMode,
     CCLPureModeTransferFunction,

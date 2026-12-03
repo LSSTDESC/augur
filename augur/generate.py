@@ -23,20 +23,9 @@ import os
 
 import firecrown.likelihood.weak_lensing as wl
 import firecrown.likelihood.number_counts as nc
-# firecrown 1.16 re-exports CMBConvergence from firecrown.likelihood, 1.15 keeps
-# it in the private _cmb submodule, and earlier versions expose it as
-# firecrown.likelihood.cmb.
-try:
-    from firecrown.likelihood import CMBConvergence
-except ImportError:
-    try:
-        from firecrown.likelihood._cmb import CMBConvergence
-    except ImportError:
-        from firecrown.likelihood.cmb import CMBConvergence
-from firecrown.likelihood.two_point import TwoPoint
-from firecrown.likelihood.gaussian import ConstGaussian
+from firecrown.likelihood import CMBConvergence, ConstGaussian, TwoPoint
 from firecrown.metadata_types import MEASURED_TYPE_STRING_MAP
-from firecrown.parameters import ParamsMap
+from firecrown.updatable import ParamsMap
 from augur.utils.config_io import _check_path_exists, parse_config
 from augur.utils.theory_utils import compute_new_theory_vector
 from augur.utils.firecrown_interface import create_modeling_tools

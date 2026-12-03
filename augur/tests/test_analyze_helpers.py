@@ -946,7 +946,7 @@ def test_zero_scalar_mnu_does_not_warn():
 def test_f_steps_hmcode_listed_under_systematics():
     """Regression: a stepped HMCode_logT_AGN never reached firecrown. The step goes first:
     with a shallow copy of pars_fid only the first evaluation was overwritten."""
-    from firecrown.parameters import ParamsMap
+    from firecrown.updatable import ParamsMap
     from augur.tests.test_theory_utils import _Recorder
     pars = {'Omega_c': 0.2, 'sigma8': 0.8,
             'extra_parameters': {'camb': {'halofit_version': 'mead2020_feedback',

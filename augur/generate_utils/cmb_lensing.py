@@ -7,19 +7,10 @@ SACC data vector and builds matching firecrown ``TwoPoint`` statistics.
 import numpy as np
 import warnings
 
-# firecrown 1.16 re-exports CMBConvergence from firecrown.likelihood, 1.15 keeps
-# it in the private _cmb submodule, and earlier versions expose it as
-# firecrown.likelihood.cmb.
-try:
-    from firecrown.likelihood import CMBConvergence
-except ImportError:
-    try:
-        from firecrown.likelihood._cmb import CMBConvergence
-    except ImportError:
-        from firecrown.likelihood.cmb import CMBConvergence
-from firecrown.likelihood.two_point import TwoPoint
+from firecrown.likelihood import CMBConvergence, TwoPoint
 
 from augur.utils.firecrown_interface import create_twopoint_filter
+from augur.generate_utils.sacc_interface import add_data_points
 from augur.utils.config_io import parse_array
 
 
@@ -159,7 +150,7 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
             if ignore_sc:
                 ells_here = ells
 
-            S.add_ell_cl(key, tr1, tr2, ells_here, np.zeros(len(ells_here)))
+            add_data_points(S, key, tr1, tr2, ells_here, np.zeros(len(ells_here)))
             stats.append(
                 TwoPoint(
                     source0=sources[tr1],

@@ -32,3 +32,12 @@ def test_generate_use_sacc_round_trip(tmp_path):
     # The likelihood must cover every data type present in the file.
     types = {st.statistic.sacc_data_type for st in lk.statistics}
     assert types == set(S.get_data_types())
+
+
+def test_gaus_internal_is_deprecated():
+    import pytest
+    base_path = Path(__file__).parent
+    config = parse_config(f'{base_path}/test.yaml')
+    config['cov_options'] = {'cov_type': 'gaus_internal', 'fsky': 0.3}
+    with pytest.warns(FutureWarning, match='deprecated'):
+        generate(config, write_sacc=False)

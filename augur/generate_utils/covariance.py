@@ -78,6 +78,11 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None):
     _active = set(probes) if probes else {'harmonic'}
 
     if cov_type == 'gaus_internal':
+        warnings.warn(
+            "cov_type 'gaus_internal' is deprecated and will be removed in a future "
+            "release; use cov_type 'tjpcov' (set cov_options.binning_info.ell_edges).",
+            FutureWarning, stacklevel=2,
+        )
         unsupported = _active - _gaus_supported
         if unsupported:
             warnings.warn(

@@ -14,15 +14,11 @@ import sacc
 import sacc.windows
 import warnings
 
-# firecrown 1.15 re-exports LogLinearElls from firecrown.generators; earlier
-# versions only expose it via the two_point submodule.
-try:
-    from firecrown.generators import LogLinearElls
-except ImportError:
-    from firecrown.generators.two_point import LogLinearElls
-from firecrown.likelihood.two_point import TwoPoint
+from firecrown.generators import LogLinearElls
+from firecrown.likelihood import TwoPoint
 from augur.utils.firecrown_interface import create_twopoint_filter
 from augur.generate_utils.scale_cuts import parse_combination_scale_cut
+from augur.generate_utils.sacc_interface import add_data_points
 from augur.generate_utils.tracers import get_tracers
 from augur.utils.config_io import parse_array
 
@@ -253,9 +249,8 @@ def add_real_space_two_point(config, S, sources, dndz, cosmo):
             windows = [sacc.windows.TopHatWindow(float(lo), float(hi))
                        for lo, hi in zip(lo_here, hi_here)]
 
-            S.add_theta_xi(key, tr1, tr2,
-                           theta_here, np.zeros(len(theta_here)),
-                           window=windows)
+            add_data_points(S, key, tr1, tr2, theta_here, np.zeros(len(theta_here)),
+                            window=windows)
 
             stats.append(
                 TwoPoint(source0=sources[tr1], source1=sources[tr2],
