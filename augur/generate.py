@@ -28,7 +28,7 @@ from firecrown.metadata_types import MEASURED_TYPE_STRING_MAP
 from firecrown.updatable import ParamsMap
 from augur.utils.config_io import _check_path_exists, parse_config
 from augur.utils.theory_utils import compute_new_theory_vector
-from augur.utils.firecrown_interface import create_modeling_tools
+from augur.utils.firecrown_interface import create_modeling_tools, _create_ccl_factory
 from augur.utils.firecrown_interface import load_likelihood_from_yaml
 from augur.utils.firecrown_interface import create_twopoint_filter
 import pyccl as ccl
@@ -198,20 +198,12 @@ def _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood):
 
 
 def _resolve_tools(config, tools):
-    """Create or validate modelling tools, returning (tools, cosmo).
-
-    If *tools* is None, calls :func:`create_modeling_tools`.  Otherwise
-    ensures the CCL cosmology is attached.
+    """Return (tools, cosmo): *tools*, or new ones built from the config, and the
+    config's fiducial cosmology.
     """
     if tools is None:
-        tools, cosmo = create_modeling_tools(config)
-    else:
-        if tools.ccl_cosmo is None:
-            cosmo = tools.ccl_factory.build()
-            tools.set_ccl_cosmology(cosmo)
-        else:
-            cosmo = tools.ccl_cosmo
-    return tools, cosmo
+        return create_modeling_tools(config)
+    return tools, _create_ccl_factory(deepcopy(config))[1]
 
 
 def _sacc_to_disk(S, *, hint_path=None, prefix="augur_sacc_",
@@ -352,7 +344,7 @@ def _refill_sacc_with_theory(S, lk):
 
     S.covariance = None
     S.data = []
-
+    # TODO: generalize for non-two-point data types (e.g. cluster counts)
     for st, tr1, tr2 in oriented_stats:
         st.ready = False
         key = (st.sacc_data_type, tr1, tr2)
@@ -664,8 +656,7 @@ def generate(configs, return_all_outputs=False, write_sacc=True, use_sacc=None,
         generate_sacc_and_stats(config)
 
     # ── 2. Modelling tools ──────────────────────────────────────────── #
-    if tools is None:
-        tools, cosmo = _resolve_tools(config, tools)
+    tools, cosmo = _resolve_tools(config, tools)
     cosmo.compute_nonlin_power()
 
     # ── 3. Likelihood ───────────────────────────────────────────────── #

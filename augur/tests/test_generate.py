@@ -41,3 +41,22 @@ def test_gaus_internal_is_deprecated():
     config['cov_options'] = {'cov_type': 'gaus_internal', 'fsky': 0.3}
     with pytest.warns(FutureWarning, match='deprecated'):
         generate(config, write_sacc=False)
+
+
+def test_generate_supplied_tools_keep_config_fiducial(tmp_path):
+    """Regression: with use_sacc, fresh supplied tools crashed (CCLFactory has no
+    build()), and tools left at a derivative step made that step the fiducial."""
+    import pytest
+    from augur.utils.firecrown_interface import create_modeling_tools
+    from augur.utils.theory_utils import compute_new_theory_vector
+    yaml_path = f'{Path(__file__).parent}/test.yaml'
+    config = parse_config(yaml_path)
+    sacc_path = str(tmp_path / 'fid.sacc')
+    config['fiducial_sacc_path'] = sacc_path
+    lk, S, tools, sys_params = generate(config, return_all_outputs=True)
+    fid = tools.get_ccl_cosmology().to_dict()
+    compute_new_theory_vector(lk, tools, sys_params, dict(fid, Omega_c=1.1 * fid['Omega_c']))
+    for supplied in (create_modeling_tools(parse_config(yaml_path))[0], tools):
+        _, _, out, _ = generate(parse_config(yaml_path), return_all_outputs=True,
+                                use_sacc=S, sacc_path=sacc_path, tools=supplied)
+        assert out.get_ccl_cosmology()['Omega_c'] == pytest.approx(fid['Omega_c'])
