@@ -5,7 +5,7 @@ import pyccl as ccl
 import sacc
 
 from augur.generate import _get_tracers, _get_scale_cuts, _build_tp_filters_from_sacc
-from augur.generate_utils.real_space import _get_scale_cuts_real_space
+from augur.generate_utils.scale_cuts import theta_cut
 
 
 def test_get_tracers_galaxy_density():
@@ -57,9 +57,14 @@ def test_get_tracers_unrecognized():
         _get_tracers('unknown_stat', (0, 1))
 
 
-def test_get_tracers_rejects_cmb_statistics():
+def test_get_tracers_cmb_statistics():
+    assert _get_tracers('cmb_convergence_cl', []) == ('cmb_convergence', 'cmb_convergence')
+    assert _get_tracers('cmbGalaxy_convergenceDensity_cl', [2]) == ('cmb_convergence', 'lens2')
+    assert _get_tracers('cmbGalaxy_convergenceShear_cl_e', [1]) == ('cmb_convergence', 'src1')
+    with pytest.raises(ValueError, match='single-bin'):
+        _get_tracers('cmbGalaxy_convergenceDensity_cl', [0, 1])
     with pytest.raises(NotImplementedError):
-        _get_tracers('cmbGalaxy_convergenceDensity_cl', [0])
+        _get_tracers('cluster_counts', [0, 1])
 
 
 def test_get_scale_cuts_scalar_lmax():
@@ -105,7 +110,7 @@ def test_get_scale_cuts_real_space_list_theta():
         'theta_max': [100.0, 200.0],
         'tracer_combs': [('lens0', 'src0'), ('lens1', 'src1')],
     }
-    theta_min, theta_max = _get_scale_cuts_real_space(stat_cfg, ('lens1', 'src1'))
+    theta_min, theta_max = theta_cut(stat_cfg, None, ('lens1', 'src1'))
     assert theta_min == 5.0
     assert theta_max == 200.0
 
@@ -122,17 +127,29 @@ def test_get_scale_cuts_real_space_list_r():
     }
     cosmo = ccl.CosmologyVanillaLCDM()
     dndz = {'lens1': FakeDndz(0.5), 'src1': FakeDndz(1.0)}
-    theta_min, theta_max = _get_scale_cuts_real_space(
-        stat_cfg,
-        ('lens1', 'src1'),
-        cosmo=cosmo,
-        dndz=dndz,
-        tr1='lens1',
-        tr2='src1',
-    )
-    assert theta_min is not None
-    assert theta_max is not None
-    assert theta_max > theta_min
+    theta_min, theta_max = theta_cut(stat_cfg, None, ('lens1', 'src1'), ('lens1', 'src1'),
+                                     lambda t: dndz[t].zav, cosmo)
+    # The conservative angles: theta_min from the nearer tracer, theta_max from the farther.
+    to_arcmin = 180.0 * 60.0 / np.pi / cosmo['h']
+    chi = {z: ccl.comoving_radial_distance(cosmo, 1 / (1 + z)) for z in (0.5, 1.0)}
+    assert theta_min == pytest.approx(12.0 / chi[0.5] * to_arcmin)
+    assert theta_max == pytest.approx(240.0 / chi[1.0] * to_arcmin)
+
+
+def test_extract_x_and_windows_keeps_real_space_windows():
+    """Regression: refilling the SACC dropped the real-space windows (the theta bin edges)."""
+    from sacc.windows import TopHatWindow
+    from augur.generate_utils.sacc_interface import extract_x_and_windows
+    S = sacc.Sacc()
+    S.add_tracer('NZ', 'src0', np.array([0.5, 1.0]), np.array([1.0, 1.0]))
+    theta = np.array([2., 4.])
+    S.add_theta_xi('galaxy_shear_xi_plus', 'src0', 'src0', theta, np.zeros(2),
+                   window=[TopHatWindow(1., 3.), TopHatWindow(3., 5.)])
+    S.add_theta_xi('galaxy_shear_xi_minus', 'src0', 'src0', theta, np.zeros(2))
+    x, windows = extract_x_and_windows(S, 'galaxy_shear_xi_plus', 'src0', 'src0')
+    assert np.array_equal(x, theta) and [(w.min, w.max) for w in windows] == [(1., 3.), (3., 5.)]
+    # Looked up by data type: xi_minus shares the pair but has no windows.
+    assert extract_x_and_windows(S, 'galaxy_shear_xi_minus', 'src0', 'src0')[1] is None
 
 
 def test_get_scale_cuts_per_bin_lmax_conservative_min():
@@ -199,7 +216,7 @@ def test_get_scale_cuts_real_space_per_bin_theta_min_conservative_max():
             ('lens2', 'src0'), ('lens2', 'src1'), ('lens2', 'src2'),
         ],
     }
-    theta_min, theta_max = _get_scale_cuts_real_space(stat_cfg, ('lens0', 'src1'))
+    theta_min, theta_max = theta_cut(stat_cfg, None, ('lens0', 'src1'))
     assert theta_min == 8.0
     assert theta_max is None
 
@@ -225,7 +242,7 @@ def test_get_scale_cuts_per_bin_with_config_bin_pairs():
     assert _get_scale_cuts(stat_cfg, [1, 1], 'galaxy_shear_cl_ee')[0] == 200
 
     stat_cfg = {'theta_min': [2.0, 5.0, 8.0], 'tracer_combs': [[0, 0], [0, 1], [1, 2]]}
-    theta_min, _ = _get_scale_cuts_real_space(stat_cfg, [1, 2], statistic='galaxy_shear_xi_plus')
+    theta_min, _ = theta_cut(stat_cfg, 'galaxy_shear_xi_plus', [1, 2])
     assert theta_min == 8.0
 
 
@@ -268,7 +285,7 @@ def test_get_scale_cuts_real_space_per_bin_theta_max_conservative_min():
             ('lens2', 'src0'), ('lens2', 'src1'), ('lens2', 'src2'),
         ],
     }
-    theta_min, theta_max = _get_scale_cuts_real_space(stat_cfg, ('lens0', 'src1'))
+    theta_min, theta_max = theta_cut(stat_cfg, None, ('lens0', 'src1'))
     assert theta_min is None
     assert theta_max == 80.0
 
@@ -321,14 +338,14 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]]}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         assert len(_real_filters(filters)) == 1
 
     def test_no_scale_cuts_cut_high_is_last_ell(self):
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]]}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         # cut_low is floored at 0.0 so the lowest bin's window is fully retained.
         assert _real_filters(filters)[0].interval == (0.0, 1000.0)
 
@@ -336,7 +353,7 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]], 'lmax': 300.0}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         real = _real_filters(filters)
         assert len(real) == 1
         assert real[0].interval[1] == pytest.approx(300.0)
@@ -345,7 +362,7 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]], 'lmax': 300.0}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=True)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, True)
         real = _real_filters(filters)
         assert len(real) == 1
         # lmax is ignored; cut_high should be last ell in sacc
@@ -355,7 +372,7 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]], 'kmax': 0.2}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         real = _real_filters(filters)
         assert len(real) == 1
         cut_high = real[0].interval[1]
@@ -366,7 +383,7 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]], 'kmax': 0.2}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=True)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, True)
         real = _real_filters(filters)
         assert len(real) == 1
         assert real[0].interval[1] == pytest.approx(1000.0)
@@ -375,7 +392,7 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1], [0, 0]]}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         # Both sacc combos are configured -> two real filters, no exclusions.
         assert len(_real_filters(filters)) == 2
         assert _exclusion_filters(filters) == []
@@ -385,7 +402,7 @@ class TestBuildTpFiltersFromSacc:
         cosmo = _make_cosmo()
         # Only (src0, src1) configured; (src0, src0) present in sacc must be dropped.
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]]}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         excl = _exclusion_filters(filters)
         assert len(excl) == 1
         # Exclusion interval sits above the last ell so no data survives it.
@@ -397,7 +414,7 @@ class TestBuildTpFiltersFromSacc:
         # src5, src6 not in sacc
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[5, 6]]}}
         with caplog.at_level(logging.WARNING, logger='augur.generate'):
-            filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+            filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         # No configured combo is present -> no real filters (only exclusions).
         assert _real_filters(filters) == []
         assert 'not found in sacc' in caplog.text.lower()
@@ -407,7 +424,7 @@ class TestBuildTpFiltersFromSacc:
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1], [5, 6]]}}
         with caplog.at_level(logging.WARNING, logger='augur.generate'):
-            filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+            filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         # Only the present combination produces a real filter
         assert len(_real_filters(filters)) == 1
         assert 'not found in sacc' in caplog.text.lower()
@@ -416,7 +433,7 @@ class TestBuildTpFiltersFromSacc:
         S = _make_sacc_shear()
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1]]}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         # cut_low is floored at 0.0 (not the first ell) so the lowest bin's full
         # bandpower window is retained under the SUPPORT filter method.
         assert _real_filters(filters)[0].interval[0] == 0.0
@@ -426,7 +443,7 @@ class TestBuildTpFiltersFromSacc:
         cosmo = _make_cosmo()
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[9, 9]]}}
         with caplog.at_level(logging.WARNING, logger='augur.generate'):
-            filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+            filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         # No configured combo is present -> no real filters.
         assert _real_filters(filters) == []
 
@@ -468,7 +485,7 @@ class TestMultipleDataTypes:
             'galaxy_density_cl': {'tracer_combs': [[0, 0], [1, 1]]},
             'galaxy_shearDensity_cl_e': {'tracer_combs': [[0, 1]]},
         }
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         assert len(_real_filters(filters)) == 5
         assert _exclusion_filters(filters) == []
 
@@ -485,7 +502,7 @@ class TestMultipleDataTypes:
             'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1], [0, 0]]},
             'galaxy_shearDensity_cl_e': {'tracer_combs': [[0, 1]]},
         }
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         assert _exclusion_filters(filters) == []
 
     def test_unconfigured_pair_still_gets_an_exclusion_filter(self, caplog):
@@ -499,7 +516,7 @@ class TestMultipleDataTypes:
             'galaxy_shearDensity_cl_e': {'tracer_combs': [[0, 1]]},
         }
         with caplog.at_level(logging.WARNING, logger='augur.generate'):
-            filters = _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood=False)
+            filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, cosmo, False)
         excluded = _exclusion_filters(filters)
         assert len(excluded) == 1
         # Placed just above the last ell so no data survives.
@@ -515,7 +532,7 @@ class TestMultipleDataTypes:
         S.add_theta_xi('galaxy_shear_xi_plus', 'src0', 'src0', np.array([2., 20., 200.]),
                        np.zeros(3))
         stat_cfg = {'galaxy_shear_cl_ee': {'tracer_combs': [[0, 1], [0, 0]]}}
-        filters = _build_tp_filters_from_sacc(stat_cfg, S, _make_cosmo(), False)
+        filters = _build_tp_filters_from_sacc({'statistics': stat_cfg}, S, _make_cosmo(), False)
         assert len(_real_filters(filters)) == 2
         excluded = _exclusion_filters(filters)
         # 2 density + 1 GGL pairs above ell 1000, 1 xi+ pair above theta 200.

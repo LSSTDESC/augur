@@ -31,7 +31,6 @@ from augur.utils.theory_utils import compute_new_theory_vector
 from augur.utils.firecrown_interface import create_modeling_tools, _create_ccl_factory
 from augur.utils.firecrown_interface import load_likelihood_from_yaml
 from augur.utils.firecrown_interface import create_twopoint_filter
-import pyccl as ccl
 
 # ── generate_utils modules ------------------------------------------------ #
 from augur.generate_utils.cosmology import initialize_cosmology
@@ -40,16 +39,17 @@ from augur.generate_utils.tracers import (
     setup_sources,
     setup_lenses,
 )
-from augur.generate_utils.harmonic import (
-    add_harmonic_two_point,
-    _get_scale_cuts as _get_scale_cuts_impl,
+from augur.generate_utils.harmonic import add_harmonic_two_point
+from augur.generate_utils.scale_cuts import (
+    config_pairs, cut_pair, cut_policy, ell_cut,
+    parse_ell_cuts as _get_scale_cuts_impl,
 )
 from augur.generate_utils.real_space import add_real_space_two_point
 from augur.generate_utils.cmb_lensing import add_cmb_lensing
 from augur.generate_utils.cluster_counts import add_cluster_counts
 from augur.generate_utils.covariance import compute_covariance
 from augur.generate_utils.sacc_interface import (
-    extract_x_and_windows, add_data_points,
+    extract_x_and_windows, add_data_points, is_harmonic,
 )
 
 
@@ -65,122 +65,94 @@ def _get_tracers(statistic, comb):
 
 
 def _get_scale_cuts(stat_cfg, comb, statistic=None):
-    """Backward-compatible wrapper — see :func:`augur.generate_utils.harmonic._get_scale_cuts`."""
+    """Backward-compatible wrapper — see :func:`augur.generate_utils.scale_cuts.parse_ell_cuts`."""
     return _get_scale_cuts_impl(stat_cfg, comb, statistic)
 
 
-def _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood):
+def _sacc_zmean(S):
+    """Tracer name -> mean redshift of its n(z) in *S*, for ``kmax``/``r`` cuts."""
+    def zmean(name):
+        tracer = S.get_tracer(name)
+        return np.average(tracer.z, weights=tracer.nz)
+    return zmean
+
+
+def _pairs_beyond_cuts(config, S, cosmo):
+    """``statistics`` pairs whose SACC bins reach beyond their scale cut."""
+    zmean = _sacc_zmean(S)
+    beyond = []
+    for (key, tr1, tr2), (stat_cfg, comb) in config_pairs(
+            {'statistics': config.get('statistics')}).items():
+        ells = S.get_ell_cl(key, tr1, tr2)[0]
+        upper = ell_cut(stat_cfg, key, comb, (tr1, tr2), zmean, cosmo)
+        if len(ells) and upper is not None and ells.max() > upper:
+            beyond.append((key, tr1, tr2))
+    return beyond
+
+
+def _build_tp_filters_from_sacc(config, S, cosmo, ignore_sc_likelihood):
     """
     Build ``TwoPointBinFilter`` objects for the ``Firecrown_Factory`` + *use_sacc*
     path so that scale cuts and tracer subsetting are honoured when the data
     vector comes from a pre-existing SACC (instead of being generated here).
 
-    For every tracer combination listed under a harmonic ``statistics`` block:
+    Every harmonic pair the config lists (``statistics`` and ``cmb_lensing.statistics``)
+    gets the same ``lmax``/``kmax`` cut as in generation, with mean redshifts taken from
+    the SACC tracers; with ``ignore_sc_likelihood`` the filter spans the SACC's ell range.
+    Listed pairs absent from the SACC are skipped with a warning.
 
-    - combinations absent from the SACC are skipped (with a warning);
-    - the upper cut is taken from ``kmax``/``lmax`` (or the SACC's own ell range
-      when ``ignore_sc_likelihood`` is set);
-    - the lower bound is floored at 0 (there is no lower scale cut here; see the
-      note below).
-
-    Combinations present in the SACC but *not* listed in the config -- including
-    every combination of a data type the config omits -- are excluded from the
-    likelihood via an out-of-range filter, so a pre-made SACC can carry more data
-    than a given analysis uses.
+    Pairs present in the SACC but listed in no config section -- including every pair
+    of a data type the config omits -- are excluded from the likelihood via an
+    out-of-range filter, so a pre-made SACC can carry more data than a given analysis
+    uses.
 
     Parameters
     ----------
-    stat_cfg : dict
-        The ``statistics`` section of the config (nested format only).
+    config : dict
+        Full config; only the nested statistics format is supported.
     S : sacc.Sacc
         Pre-existing SACC supplying the data vector.
     cosmo : pyccl.Cosmology
         Fiducial cosmology, used only for the ``kmax`` -> ``lmax`` conversion.
     ignore_sc_likelihood : bool
-        When *True*, ell cuts are suppressed and filters span the full SACC ell
-        range (tracer subsetting is still applied).
+        When *True*, ell cuts are suppressed (tracer subsetting is still applied).
 
     Returns
     -------
     tp_filters : list of firecrown ``TwoPointBinFilter``
     """
+    pairs = config_pairs(config)
+    zmean = _sacc_zmean(S)
     tp_filters = []
-
-    for key in stat_cfg.keys():
-        # Restrict to this data type so cross-probe combinations don't collide.
-        sacc_combs = set(S.get_tracer_combinations(data_type=key))
-        config_stats = stat_cfg[key]['tracer_combs']
-        config_pairs = set()
-
-        for comb in config_stats:
-            lmax, kmax = _get_scale_cuts(stat_cfg[key], comb, key)
-            tr1, tr2 = _get_tracers(key, comb)
-            config_pairs.add((tr1, tr2))
-
-            if (tr1, tr2) not in sacc_combs and (tr2, tr1) not in sacc_combs:
-                logger.warning(
-                    'Tracer combination (%s, %s) for %s not found in SACC; skipping.',
-                    tr1, tr2, key,
-                )
-                continue
-
-            try:
-                ells_in_sacc, _ = S.get_ell_cl(key, tr1, tr2)
-            except Exception:
-                logger.warning(
-                    'Could not retrieve ells for (%s, %s) / %s from SACC; skipping.',
-                    tr1, tr2, key,
-                )
-                continue
-            if len(ells_in_sacc) == 0:
-                # sacc warns and returns empty arrays rather than raising, so the
-                # try/except above does not cover this case.
-                logger.warning(
-                    'No data points for (%s, %s) / %s in sacc; skipping.',
-                    tr1, tr2, key
-                )
-                continue
-
-            # cut_low is the floor of the kept range, not a lower scale cut. With
-            # bandpower windows and the default SUPPORT filter method a bin is
-            # kept only if its whole window lies within [cut_low, cut_high]; using
-            # the lowest bin CENTRE would straddle its window and silently drop
-            # that bin, so we floor at 0.
-            cut_low = 0.0
-
-            if ignore_sc_likelihood:
-                cut_high = float(ells_in_sacc[-1])
-            elif (kmax is not None) and (kmax != 'None'):
-                t1, t2 = S.get_tracer(tr1), S.get_tracer(tr2)
-                zmean1 = np.average(t1.z, weights=t1.nz)
-                zmean2 = np.average(t2.z, weights=t2.nz)
-                a12 = np.array([1.0 / (1 + zmean1), 1.0 / (1 + zmean2)])
-                cut_high = float(np.min(kmax * ccl.comoving_radial_distance(cosmo, a12)))
-            elif (lmax is not None) and (lmax != 'None'):
-                cut_high = float(lmax)
-            else:
-                cut_high = float(ells_in_sacc[-1])
-
-            tp_filters.append(
-                create_twopoint_filter(key, tr1, tr2, cut_low=cut_low, cut_high=cut_high)
+    for (key, tr1, tr2), (stat_cfg, comb) in pairs.items():
+        if not is_harmonic(key):
+            # TODO: real-space pairs through use_sacc: theta_cut on the SACC 'theta' tags, and
+            #  statistics from every section in _build_sources_and_stats_from_sacc (which still
+            #  requires `statistics`, and builds no real-space or CMB statistics).
+            continue
+        ells, _ = S.get_ell_cl(key, tr1, tr2)
+        if len(ells) == 0:
+            logger.warning(
+                'Tracer combination (%s, %s) for %s not found in SACC (pairs must match '
+                'the stored order); skipping.', tr1, tr2, key,
             )
+            continue
+        upper = None if ignore_sc_likelihood else ell_cut(
+            stat_cfg, key, comb, (tr1, tr2), zmean, cosmo)
+        tp_filters.append(cut_pair(key, (tr1, tr2), ells, None, upper, (False, True))[1])
 
     # Firecrown reads every two-point data type in the SACC, so exclude each pair the
     # config does not list -- including whole data types absent from the config.
     for key in sorted(set(S.get_data_types()) & set(MEASURED_TYPE_STRING_MAP)):
-        config_tracer_pairs = {tuple(_get_tracers(key, c))
-                               for c in stat_cfg.get(key, {}).get('tracer_combs', [])}
-        sacc_only = []
-        for tr1, tr2 in S.get_tracer_combinations(data_type=key):
-            if (tr1, tr2) not in config_tracer_pairs and (tr2, tr1) not in config_tracer_pairs:
-                sacc_only.append((tr1, tr2))
-                # 'ell' for harmonic data, 'theta' for real space.
-                cut_high = float(max(p.get_tag('ell', p.get_tag('theta'))
-                                     for p in S.get_data_points(key, (tr1, tr2))))
-                tp_filters.append(
-                    create_twopoint_filter(key, tr1, tr2, cut_low=cut_high+1, cut_high=cut_high+2)
-                )
-
+        sacc_only = [(tr1, tr2) for tr1, tr2 in S.get_tracer_combinations(data_type=key)
+                     if (key, tr1, tr2) not in pairs and (key, tr2, tr1) not in pairs]
+        for tr1, tr2 in sacc_only:
+            # 'ell' for harmonic data, 'theta' for real space.
+            cut_high = float(max(p.get_tag('ell', p.get_tag('theta'))
+                                 for p in S.get_data_points(key, (tr1, tr2))))
+            tp_filters.append(
+                create_twopoint_filter(key, tr1, tr2, cut_low=cut_high+1, cut_high=cut_high+2)
+            )
         if sacc_only:
             logger.warning(
                 '%d tracer combination(s) for %s present in the sacc but not in the '
@@ -262,13 +234,7 @@ def _build_sources_and_stats_from_sacc(config, S):
         raise ValueError('statistics key is required in config file')
     stat_cfg = config['statistics']
     stats = []
-    ignore_sc = config['general'].get('ignore_scale_cuts', False)
-    ignore_sc_likelihood = config['general'].get('ignore_scale_cuts_likelihood', False)
-    if not ignore_sc and ignore_sc_likelihood:
-        raise ValueError(
-            "Cannot ignore scale cuts in likelihood while "
-            "applying them to the data vector."
-        )
+    cut_policy(config)  # validates the ignore flags
 
     # Detect flat vs nested structure
     if 'tracer_combs' in stat_cfg:
@@ -362,9 +328,10 @@ def _build_final_lk(config, S, tools, stats, tp_filters, *,
     """Re-build the likelihood after covariance has been applied.
 
     Handles three cases:
-    1. *tp_filters* present: load with scale-cut filters.
+    1. Firecrown_Factory config with *tp_filters*: load with scale-cut filters.
     2. Firecrown_Factory config but no filters: load from SACC on disk.
-    3. No factory: build a plain ConstGaussian.
+    3. No factory: build a plain ConstGaussian. The data vector is already cut (see
+       :func:`generate`), so the filters are not needed.
 
     Parameters
     ----------
@@ -372,7 +339,7 @@ def _build_final_lk(config, S, tools, stats, tp_filters, *,
         If the SACC was already written to disk (e.g. via *write_sacc*),
         pass that path here to avoid creating another temp file.
     """
-    if tp_filters:
+    if tp_filters and "Firecrown_Factory" in config:
         logger.debug("Rebuilding likelihood with scale-cut filters")
         sacc_for_rebuild = _sacc_to_disk(
             S, hint_path=sacc_on_disk_path, prefix="augur_sacc_filters_",
@@ -591,7 +558,7 @@ def generate(configs, return_all_outputs=False, write_sacc=True, use_sacc=None,
                     # applied to the pre-made SACC.  Combinations absent from the
                     # config are excluded; those absent from the SACC are skipped.
                     tp_filters = _build_tp_filters_from_sacc(
-                        stat_cfg, S, cosmo, ignore_sc_likelihood
+                        config, S, cosmo, ignore_sc_likelihood
                     )
                     lk = load_likelihood_from_yaml(
                         config, tools.ccl_factory, sacc_input, filters=tp_filters
@@ -632,6 +599,14 @@ def generate(configs, return_all_outputs=False, write_sacc=True, use_sacc=None,
                     lk, tools, sys_params, _pars, return_all=True
                 )
             else:
+                beyond = _pairs_beyond_cuts(config, S, cosmo) if cut_policy(config)[1] else []
+                if beyond:
+                    raise ValueError(
+                        "use_sacc without Firecrown_Factory reads the SACC as stored and "
+                        f"cannot apply scale cuts, but {len(beyond)} pair(s) have bins beyond "
+                        f"their cut, e.g. {beyond[0]}. Add Firecrown_Factory, pass a SACC "
+                        "already cut, or set ignore_scale_cuts_likelihood: True."
+                    )
                 lk = ConstGaussian(statistics=stats)
                 logger.debug(
                     "use_sacc path: building ConstGaussian with %d statistics",
@@ -652,6 +627,13 @@ def generate(configs, return_all_outputs=False, write_sacc=True, use_sacc=None,
     # ================================================================== #
 
     # ── 1. Generate placeholder SACC and statistics ─────────────────── #
+    # Without a factory there are no likelihood filters: cuts must be in the data vector.
+    if "Firecrown_Factory" not in config and cut_policy(config) == (False, True):
+        raise ValueError(
+            "Without Firecrown_Factory the likelihood reads the data vector as stored, so "
+            "ignore_scale_cuts: True also needs ignore_scale_cuts_likelihood: True "
+            "(or add Firecrown_Factory)."
+        )
     S, cosmo, stats, sys_params, tp_filters, active_probes = \
         generate_sacc_and_stats(config)
 

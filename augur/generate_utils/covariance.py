@@ -3,7 +3,7 @@
 import numpy as np
 import warnings
 
-from augur.utils.cov_utils import get_gaus_cov, get_SRD_cov, get_noise_power
+from augur.utils.cov_utils import get_gaus_cov, get_SRD_cov, get_noise_power, bin_positions
 from augur.utils.cov_utils import TJPCovGaus, TJPCovClusterGaus, TJPCovClusterSSC
 from augur.utils.config_io import parse_array
 
@@ -225,12 +225,14 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None):
                     blocks = pool.starmap(_covariance_block, pairs)
 
             cov_fourier = np.zeros((ndata, ndata))
-            # scale-cuts taken into account here
+            # Blocks cover every ell bin; each kept data point picks its own row.
+            ells_all = np.array(S.get_tag('ell'), dtype=float)
             for (t1, t2), blk in zip(pairs, blocks):
                 ii, jj = S.indices(tracers=t1), S.indices(tracers=t2)
-                ii_all, jj_all = np.meshgrid(ii, jj, indexing='ij')
-                cov_fourier[ii_all, jj_all] = blk[:len(ii), :len(jj)]
-                cov_fourier[jj_all.T, ii_all.T] = blk[:len(ii), :len(jj)].T
+                sub = blk[np.ix_(bin_positions(ells_all[ii], tjpcov_ell_edges),
+                                 bin_positions(ells_all[jj], tjpcov_ell_edges))]
+                cov_fourier[np.ix_(ii, jj)] = sub
+                cov_fourier[np.ix_(jj, ii)] = sub.T
 
             cov_all += cov_fourier
 

@@ -1,5 +1,5 @@
 # SRD Year 1, 3x2pt analysis (factory path).
-# See README.md for all available options.
+# See config_guide.md for all available options.
 
 fiducial_sacc_path: test_test_test_all_y1_real.sacc
 
@@ -20,7 +20,7 @@ cosmo:
     transfer_function: 'eisenstein_hu'
     matter_power_spectrum: 'halofit'
 
-# See README sections "ccl_accuracy", "pt_calculator", "hm_calculator"
+# See config_guide.md sections "ccl_accuracy", "pt_calculator", "hm_calculator"
 # for additional accuracy tuning and non-linear modeling options.
 ccl_accuracy:
     spline_params:
@@ -71,7 +71,7 @@ systematics:
     # lens3_sigma_z: 1.0
     # lens4_sigma_z: 1.0
 
-# See README section "Firecrown_Factory" for all available systematic factories.
+# See config_guide.md section "Firecrown_Factory" for all available systematic factories.
 Firecrown_Factory:
     TwoPointFactory:
         correlation_space: real
@@ -85,7 +85,7 @@ Firecrown_Factory:
         cmb_factories: []
         int_options: null
 
-# See README section "sources" for alternative Nz_type options.
+# See config_guide.md section "sources" for alternative Nz_type options.
 sources:
     nbins: 5
     ndens: 10
@@ -124,12 +124,12 @@ statistics_real_space:
             n_log: 200
 
 
-# See README section "cov_options" for gaus_internal and tjpcov alternatives.
+# See config_guide.md section "cov_options" for gaus_internal and tjpcov alternatives.
 cov_options:
     cov_type: 'NONE'
     # SRD_cov_path: "{{ env['AUGUR_DIR'] }}/data/Y1_3x2_SRD_cov.npy"
 
-# See README section "fisher" for parameter transforms, derivkit args,
+# See config_guide.md section "fisher" for parameter transforms, derivkit args,
 # and the alternative `parameters` mode with explicit bounds.
 fisher:
     var_pars: ['Omega_c', 'sigma8', 'n_s', 'w0', 'wa', 'Omega_b', 'h',

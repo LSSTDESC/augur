@@ -63,6 +63,8 @@ def add_cluster_counts(config, S, sources, cosmo):
     cc_cfg = config.get('cluster_counts', None)
     if cc_cfg is None:
         return [], []
+    # TODO: when counts are implemented (cluster_nc branch), call scale_cuts.cut_policy and
+    #  reject scale-cut keys, as the two-point probes do.
 
     warnings.warn(
         "Cluster count generation is not yet implemented in Augur. "
