@@ -61,7 +61,7 @@ Top-level flags controlling analysis behavior.
 |-----|------|---------|-------------|
 | `ignore_scale_cuts` | `bool` | `False` | If `True`, ignores all `kmax`/`lmax` values when building the data vector—all multipoles are included. |
 | `ignore_scale_cuts_likelihood` | `bool` | `False` | If `True`, ignores scale cuts when constructing the Firecrown likelihood. Cannot be `True` if `ignore_scale_cuts` is `False`. |
-| `bandpower_windows` | `str` or `None` | `None` | Controls bandpower window treatment. Options: `'tophat'` (adds top-hat bandpower windows to SACC), `'NaMaster'` (not yet implemented), or `None` (no windows). |
+| `bandpower_windows` | `str` or `None` | `None` | Controls bandpower window treatment (any case). `'tophat'`: top-hat windows for `statistics`. `'NaMaster'`: NaMaster bandpower windows from the `surveys` masks for `statistics` and `cmb_lensing`, labelled with each band's mean multipole. These need `surveys.footprint.namaster`, `ell_edges` whose last edge is at most `3 * nside`, and `nside >= 32`. They are not normalized, so they include leakage from outside each band. `None`: no windows. Scale cuts keep bands by their label. |
 
 ```yaml
 general:
@@ -371,8 +371,9 @@ lenses:
 
 *(Optional.)* Survey footprints and NaMaster settings, read by
 `augur/generate_utils/namaster.py`. The NaMaster covariance
-(`cov_options.gaussian: namaster`) uses it; data-vector bandpower windows do not
-use it yet.
+(`cov_options.gaussian: namaster`) and the NaMaster bandpower windows
+(`general.bandpower_windows: NaMaster`) use it, sharing one set of coupling
+matrices.
 
 `surveys.footprint` holds the masks and NaMaster settings shared by all probes.
 Each probe entry (`sources`, `lenses`, `cmb_lensing`, `cluster_counts`) names the
@@ -515,6 +516,8 @@ cov_options:
 | `IA` | `float` or `None` | IA amplitude for the covariance. |
 | `binning_info.ell_edges` | `str` (evaluable) | Multipole bin edges for TJPCov. |
 | `gaussian` | `str` | `fsky` (default, Knox formula) or `namaster`: the NaMaster Gaussian covariance on the `surveys` masks, with every cross-covariance between probes on different masks. Needs `surveys.footprint.namaster` and every band stored for every pair (`general.ignore_scale_cuts: True`). |
+| `ssc` | `bool` | Add the halo-model super-sample covariance of the galaxy C_ell (TJPCov's `FourierSSCHaloModel`: Tinker08 mass function, Tinker10 bias, Duffy08 NFW, linear galaxy bias; evaluated at the band labels). With `gaussian: namaster` the variance of the background mode, sigma2_B, comes from the power spectrum of the (apodized) masks; with `gaussian: fsky` from a disc of `fsky`. Like the Gaussian part, it uses TJPCov's tracers (IA from `IA`). Not for CMB lensing. Default `False`. |
+| `nproc` | `int` | Processes computing TJPCov Fourier covariance blocks (forked; each runs single-threaded). Default: every available CPU for `gaussian: namaster` or `ssc`, whose blocks are the cost of a run; `1` otherwise. |
 | `noise_coupled` | `dict` | `namaster` only. Coupled noise (the noise pseudo-C_ell on the tracer's mask, e.g. the mean over noise-only simulations, as from `pymaster.compute_coupled_cell`) per tracer, e.g. `{cmb_convergence: nl_cp.dat, lens0: 2.1e-9}`. Values are read like `cmb_lensing.noise_cl`. Tracers not listed get the white-noise value `N * mean(mask**2)`, which is exact for homogeneous noise on a mask applied to the map. Give it for inhomogeneous noise (depth variations), or for galaxy masks that are weight or completeness maps, where shot noise scales with `mean(mask)` instead. |
 
 CMB-lensing reconstruction noise for every covariance type is set by

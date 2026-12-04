@@ -36,7 +36,7 @@ except ImportError:
 from firecrown.likelihood.two_point import TwoPoint
 from firecrown.likelihood.gaussian import ConstGaussian
 from firecrown.parameters import ParamsMap
-from augur.utils.config_io import _check_path_exists, parse_config
+from augur.utils.config_io import _check_path_exists, parse_config, bandpower_windows
 from augur.utils.theory_utils import compute_new_theory_vector
 from augur.utils.firecrown_interface import create_modeling_tools
 from augur.utils.firecrown_interface import load_likelihood_from_yaml
@@ -58,6 +58,7 @@ from augur.generate_utils.real_space import add_real_space_two_point
 from augur.generate_utils.cmb_lensing import add_cmb_lensing
 from augur.generate_utils.cluster_counts import add_cluster_counts
 from augur.generate_utils.covariance import compute_covariance
+from augur.generate_utils.namaster import require_namaster
 from augur.generate_utils.sacc_interface import (
     extract_x_and_windows, add_data_points,
 )
@@ -150,11 +151,7 @@ def _build_tp_filters_from_sacc(stat_cfg, S, cosmo, ignore_sc_likelihood):
                 )
                 continue
 
-            # cut_low is the floor of the kept range, not a lower scale cut. With
-            # bandpower windows and the default SUPPORT filter method a bin is
-            # kept only if its whole window lies within [cut_low, cut_high]; using
-            # the lowest bin CENTRE would straddle its window and silently drop
-            # that bin, so we floor at 0.
+            # cut_low is the floor of the kept range, not a lower scale cut.
             cut_low = 0.0
 
             if ignore_sc_likelihood:
@@ -300,6 +297,7 @@ def _build_sources_and_stats_from_sacc(config, S):
         )
 
     # Detect flat vs nested structure
+    normalize_window = bandpower_windows(config) != 'namaster'
     if 'tracer_combs' in stat_cfg:
         data_types = S.get_data_types()
         if len(data_types) != 1:
@@ -312,7 +310,7 @@ def _build_sources_and_stats_from_sacc(config, S):
             tr1, tr2 = _get_tracers(key, comb)
             stats.append(
                 TwoPoint(source0=sources[tr1], source1=sources[tr2],
-                         sacc_data_type=key)
+                         sacc_data_type=key, normalize_window=normalize_window)
             )
     else:
         for key in stat_cfg:
@@ -320,7 +318,7 @@ def _build_sources_and_stats_from_sacc(config, S):
                 tr1, tr2 = _get_tracers(key, comb)
                 stats.append(
                     TwoPoint(source0=sources[tr1], source1=sources[tr2],
-                             sacc_data_type=key)
+                             sacc_data_type=key, normalize_window=normalize_window)
                 )
 
     sys_params = config.get('systematics', {})
@@ -355,7 +353,7 @@ def _refill_sacc_with_theory(S, lk):
             tr1, tr2 = tr2, tr1
         oriented_stats.append((st, tr1, tr2))
         lk_tracer_keys.add((dtype, tr1, tr2))
-        x_dict[(tr1, tr2)], win_dict[(tr1, tr2)] = extract_x_and_windows(
+        x_dict[(dtype, tr1, tr2)], win_dict[(dtype, tr1, tr2)] = extract_x_and_windows(
             S, dtype, tr1, tr2,
         )
 
@@ -375,10 +373,11 @@ def _refill_sacc_with_theory(S, lk):
 
     for st, tr1, tr2 in oriented_stats:
         st.ready = False
+        key = (st.sacc_data_type, tr1, tr2)
         add_data_points(
             S, st.sacc_data_type, tr1, tr2,
-            x_dict[(tr1, tr2)], st.get_theory_vector(),
-            window=win_dict[(tr1, tr2)],
+            x_dict[key], st.get_theory_vector(),
+            window=win_dict[key],
         )
 
     S.data.extend(other_data)
@@ -425,7 +424,7 @@ def _build_final_lk(config, S, tools, stats, tp_filters, *,
 #  generate_sacc_and_stats
 # -------------------------------------------------------------------------- #
 
-def generate_sacc_and_stats(config):
+def generate_sacc_and_stats(config, namaster=None):
     """
     Generate a placeholder SACC file containing the data-vector
     combinations and tracers specified in the configuration, together with
@@ -443,6 +442,9 @@ def generate_sacc_and_stats(config):
     ----------
     config : dict or path
         Analysis configuration dictionary (or path to YAML).
+    namaster : NaMasterWorkspaces, optional
+        NaMaster products for ``general.bandpower_windows: namaster``; built from
+        ``config['surveys']`` if not given.
 
     Returns
     -------
@@ -460,6 +462,9 @@ def generate_sacc_and_stats(config):
         Which probes are present (e.g. ``['harmonic', 'cmb_lensing']``).
     """
     config = parse_config(config)
+    if bandpower_windows(config) == 'namaster':
+        # One set of coupling matrices for every probe's windows.
+        namaster = require_namaster(config, namaster, 'general.bandpower_windows: namaster')
 
     # ── 1. Cosmology ──────────────────────────────────────────────────── #
     cosmo, _ = initialize_cosmology(config)
@@ -487,7 +492,7 @@ def generate_sacc_and_stats(config):
     # 4a. Harmonic-space two-point (required for existing configs)
     if 'statistics' in config:
         stats_h, filters_h = add_harmonic_two_point(
-            config, S, sources, dndz, cosmo
+            config, S, sources, dndz, cosmo, namaster=namaster
         )
         all_stats.extend(stats_h)
         all_tp_filters.extend(filters_h)
@@ -512,7 +517,7 @@ def generate_sacc_and_stats(config):
             )
         else:
             stats_cmb, filters_cmb = add_cmb_lensing(
-                config, S, sources, dndz, cosmo
+                config, S, sources, dndz, cosmo, namaster=namaster
             )
             all_stats.extend(stats_cmb)
             all_tp_filters.extend(filters_cmb)
@@ -679,8 +684,13 @@ def generate(configs, return_all_outputs=False, write_sacc=True, use_sacc=None,
     # ================================================================== #
 
     # ── 1. Generate placeholder SACC and statistics ─────────────────── #
+    # NaMaster windows and covariance share one set of coupling matrices.
+    namaster = None
+    if (bandpower_windows(config) == 'namaster'
+            or str(config.get('cov_options', {}).get('gaussian')).lower() == 'namaster'):
+        namaster = require_namaster(config, needed_by='NaMaster windows or covariance')
     S, cosmo, stats, sys_params, tp_filters, active_probes = \
-        generate_sacc_and_stats(config)
+        generate_sacc_and_stats(config, namaster=namaster)
 
     # ── 2. Modelling tools ──────────────────────────────────────────── #
     if tools is None:
@@ -707,7 +717,7 @@ def generate(configs, return_all_outputs=False, write_sacc=True, use_sacc=None,
     _refill_sacc_with_theory(S, lk)
 
     # ── 5. Covariance ───────────────────────────────────────────────── #
-    compute_covariance(config, S, lk, cosmo, tools, probes=active_probes)
+    compute_covariance(config, S, lk, cosmo, tools, probes=active_probes, namaster=namaster)
 
     # ── 6. Write SACC ───────────────────────────────────────────────── #
     if write_sacc:

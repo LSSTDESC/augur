@@ -43,6 +43,7 @@ from .namaster import (                               # noqa: F401
     NaMasterWorkspaces,
     load_survey_footprint,
     load_namaster,
+    require_namaster,
 )
 from .sacc_interface import (                          # noqa: F401
     classify_data_type,

@@ -75,6 +75,18 @@ def validate_amplitude_parameter(cosmo_cfg):
         )
 
 
+BANDPOWER_WINDOWS = ('none', 'tophat', 'namaster')
+
+
+def bandpower_windows(config):
+    """``general.bandpower_windows`` in lower case: ``'none'``, ``'tophat'`` or ``'namaster'``."""
+    mode = str((config.get('general') or {}).get('bandpower_windows')).lower()
+    if mode not in BANDPOWER_WINDOWS:
+        raise ValueError(f"general.bandpower_windows must be one of {BANDPOWER_WINDOWS} "
+                         f"(any case), got '{mode}'.")
+    return mode
+
+
 def parse_config(config):
     """
     Utility to parse configuration file

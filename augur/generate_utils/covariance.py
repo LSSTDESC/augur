@@ -1,16 +1,30 @@
 """Covariance-matrix computation for Augur SACC data vectors."""
 
+import logging
+import os
 import numpy as np
 import warnings
 
 from augur.utils.cov_utils import get_gaus_cov, get_SRD_cov, get_noise_power
-from augur.utils.cov_utils import TJPCovGaus, TJPCovNmt, TJPCovClusterGaus, TJPCovClusterSSC
-from augur.utils.config_io import parse_array
-from augur.generate_utils.namaster import load_namaster
+from augur.utils.cov_utils import (TJPCovGaus, TJPCovNmt, TJPCovSSC, TJPCovClusterGaus,
+                                   TJPCovClusterSSC)
+from augur.utils.config_io import parse_array, bandpower_windows
+from augur.generate_utils.namaster import require_namaster
 
-# TJPCov calculator shared with forked covariance workers. Set before the pool
-# is created so children inherit it instead of pickling it per task.
+logger = logging.getLogger(__name__)
+
+# TJPCov calculators (Gaussian, and super-sample or None) shared with forked covariance
+# workers. Set before the pool is created so children inherit them instead of pickling
+# them per task.
 _POOL_CALC = None
+_POOL_SSC = None
+
+
+def _available_cpus():
+    """CPUs this process may run on (its affinity set where the OS has one)."""
+    if hasattr(os, 'sched_getaffinity'):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
 
 
 def _covariance_block(tracer_comb1, tracer_comb2):
@@ -20,10 +34,36 @@ def _covariance_block(tracer_comb1, tracer_comb2):
     """
     if isinstance(_POOL_CALC, TJPCovNmt):
         # NaMaster blocks interleave bands and spin components; this unpacks them.
-        return _POOL_CALC.get_covariance_block_for_sacc(tracer_comb1, tracer_comb2)
-    return _POOL_CALC.get_covariance_block(
-        tracer_comb1, tracer_comb2, include_b_modes=False
-    )
+        # TJPCov looks up every possible data type of a pair; sacc warns on each absent one.
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', message='Empty index selected')
+            block = _POOL_CALC.get_covariance_block_for_sacc(tracer_comb1, tracer_comb2)
+            if _POOL_SSC is not None:
+                block = block + _POOL_SSC.get_covariance_block_for_sacc(tracer_comb1,
+                                                                        tracer_comb2)
+        return block
+    block = _POOL_CALC.get_covariance_block(tracer_comb1, tracer_comb2, include_b_modes=False)
+    if _POOL_SSC is not None:
+        block = block + _POOL_SSC.get_covariance_block(tracer_comb1, tracer_comb2,
+                                                       include_b_modes=False)
+    return block
+
+
+def _angular_cl(tracer1, tracer2):
+    """Worker entry point for the fiducial C_ell of the NaMaster blocks."""
+    return _POOL_CALC.angular_cl(tracer1, tracer2)
+
+
+def _pool_starmap(func, args, nproc):
+    """``func(*a)`` for each ``a`` in ``args``, on ``nproc`` forked processes."""
+    if nproc == 1:
+        return [func(*a) for a in args]
+    # limits=1 is required, not an optimisation: forking a process
+    # with live BLAS or OpenMP threads deadlocks.
+    import multiprocessing as mp
+    from threadpoolctl import threadpool_limits
+    with threadpool_limits(limits=1), mp.get_context('fork').Pool(nproc) as pool:
+        return pool.starmap(func, args, chunksize=1)
 
 
 def compute_covariance(config, S, lk, cosmo, tools, probes=None, namaster=None):
@@ -35,7 +75,9 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None, namaster=None):
       - ``'SRD'`` — pre-computed SRD covariance.
       - ``'tjpcov'`` — TJPCov Fourier-space Gaussian covariance: the fsky
         approximation, or with ``cov_options.gaussian: namaster`` the NaMaster
-        covariance on the masks of ``surveys``.
+        covariance on the masks of ``surveys``. ``cov_options.ssc: True`` adds TJPCov's
+        halo-model super-sample covariance of the galaxy C_ell, with sigma2_B from the
+        NaMaster masks (``gaussian: namaster``) or from a disc of ``fsky``.
 
     For probes that TJPCov does not support (real-space correlations),
     the covariance block is filled with an identity matrix and a warning
@@ -79,8 +121,14 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None, namaster=None):
         raise ValueError(f"cov_options.gaussian must be 'fsky' or 'namaster', got '{gaussian}'.")
     if gaussian == 'namaster' and cov_type != 'tjpcov':
         raise ValueError("cov_options.gaussian: namaster needs cov_type: tjpcov.")
+    if config['cov_options'].get('ssc') and cov_type != 'tjpcov':
+        raise ValueError("cov_options.ssc needs cov_type: tjpcov.")
     if config['cov_options'].get('noise_coupled') and gaussian != 'namaster':
         raise ValueError("cov_options.noise_coupled needs gaussian: namaster.")
+    if gaussian == 'namaster' and bandpower_windows(config) != 'namaster':
+        warnings.warn("cov_options.gaussian: namaster is the covariance of NaMaster bandpowers, "
+                      "but the data vector has no NaMaster windows. Set "
+                      "general.bandpower_windows: namaster to match them.")
 
     # ---- check whether TJPCov can handle the requested probes ---------- #
     # unsupported_probes = []
@@ -203,12 +251,7 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None, namaster=None):
             pairs = [(combs[i], combs[j])
                      for i in range(len(combs)) for j in range(i, len(combs))]
             if gaussian == 'namaster':
-                namaster = namaster or load_namaster(config)
-                if namaster is None:
-                    raise ValueError(
-                        "cov_options.gaussian: namaster needs a surveys.footprint.namaster "
-                        "section (it may be empty)."
-                    )
+                namaster = require_namaster(config, namaster, 'cov_options.gaussian: namaster')
                 tjpcov_config['tjpcov']['cov_type'] = ['FourierGaussianNmt']
                 tjpcov_config['tjpcov']['noise_coupled'] = \
                     config['cov_options'].get('noise_coupled')
@@ -219,6 +262,16 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None, namaster=None):
                 tjpcov_config['tjpcov']['cov_type'] = ['FourierGaussianFsky']
                 tjpcov_config['tjpcov']['fsky'] = config['cov_options']['fsky']
                 cov_calc = TJPCovGaus(tjpcov_config)
+
+            ssc_calc = None
+            if config['cov_options'].get('ssc'):
+                # Halo-model super-sample covariance of the galaxy C_ell, from the NaMaster
+                # masks or, with gaussian: fsky, from a disc of cov_options.fsky.
+                if has_cmb:
+                    raise NotImplementedError("cov_options.ssc covers galaxy two-point "
+                                              "statistics only, not CMB lensing.")
+                ssc_calc = TJPCovSSC(tjpcov_config,
+                                     namaster if gaussian == 'namaster' else None)
 
             # if config['general']['ignore_scale_cuts']:
             #     cov_fourier = cov_calc.get_covariance()
@@ -235,25 +288,40 @@ def compute_covariance(config, S, lk, cosmo, tools, probes=None, namaster=None):
             #             cov_fourier[ii_all, jj_all] = cov_here[:len(ii), :len(jj)]
             #             cov_fourier[jj_all.T, ii_all.T] = cov_here[:len(ii), :len(jj)].T
 
-            nproc = int(config['cov_options'].get('nproc', 1))
-            global _POOL_CALC
-            _POOL_CALC = cov_calc
+            # NaMaster parallelises a block only over its bands (the top band holds
+            # most multipoles), so its blocks scale far better across processes.
+            nproc = config['cov_options'].get('nproc')
+            if nproc is None:
+                nproc = _available_cpus() if gaussian == 'namaster' or ssc_calc else 1
+            nproc = max(1, min(int(nproc), len(pairs)))
+            order = list(range(len(pairs)))
+            if isinstance(cov_calc, TJPCovNmt):
+                # Costliest first, so no slow block starts last: the cost grows ~4x
+                # per spin-2 field.
+                order.sort(key=lambda i: -sum(cov_calc.get_tracer_spin(t)
+                                              for t in (*pairs[i][0], *pairs[i][1])))
+            global _POOL_CALC, _POOL_SSC
+            _POOL_CALC, _POOL_SSC = cov_calc, ssc_calc
             try:
+                if ssc_calc is not None:
+                    ssc_calc.precompute(pairs)
                 if isinstance(cov_calc, TJPCovNmt):
                     cov_calc.precompute(pairs)  # before forking, so workers share them
-                if nproc == 1:
-                    blocks = [_covariance_block(*p) for p in pairs]
-                else:
-                    # limits=1 is required, not an optimisation: forking a process
-                    # with live BLAS threads deadlocks.
-                    import multiprocessing as mp
-                    from threadpoolctl import threadpool_limits
-                    with threadpool_limits(limits=1), \
-                            mp.get_context('fork').Pool(nproc) as pool:
-                        blocks = pool.starmap(_covariance_block, pairs)
+                    missing = cov_calc.missing_cls(pairs)
+                    if missing:
+                        cov_calc.angular_cl(*missing[0])  # cosmology splines, before forking
+                        cls = _pool_starmap(_angular_cl, missing[1:],
+                                            max(1, min(nproc, len(missing) - 1)))
+                        cov_calc._cls.update(zip(missing[1:], cls))
+                logger.info("Computing %d covariance blocks on %d processes", len(pairs), nproc)
+                done = _pool_starmap(_covariance_block, [pairs[i] for i in order], nproc)
+                blocks = [None] * len(pairs)
+                for i, blk in zip(order, done):
+                    blocks[i] = blk
             finally:
                 if isinstance(cov_calc, TJPCovNmt):
                     cov_calc.cleanup()
+                _POOL_SSC = None
 
             cov_fourier = np.zeros((ndata, ndata))
             # scale-cuts taken into account here

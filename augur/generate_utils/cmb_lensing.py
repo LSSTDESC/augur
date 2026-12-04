@@ -20,7 +20,9 @@ except ImportError:
 from firecrown.likelihood.two_point import TwoPoint
 
 from augur.utils.firecrown_interface import create_twopoint_filter
-from augur.utils.config_io import parse_array
+from augur.utils.config_io import parse_array, bandpower_windows
+from augur.generate_utils.harmonic import add_namaster_cl, band_ells
+from augur.generate_utils.namaster import require_namaster
 
 
 def _beam_ell_max(cmb_cfg, default=10000.0):
@@ -32,7 +34,7 @@ def _beam_ell_max(cmb_cfg, default=10000.0):
     return ell_max if ell_max > 0 else default
 
 
-def add_cmb_lensing(config, S, sources, dndz, cosmo):
+def add_cmb_lensing(config, S, sources, dndz, cosmo, namaster=None):
     """
     Populate a SACC object with harmonic CMB-lensing data points.
 
@@ -50,6 +52,10 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
         kept for API consistency).
     cosmo : pyccl.Cosmology
         Fiducial cosmology.
+    namaster : NaMasterWorkspaces, optional
+        NaMaster products for ``general.bandpower_windows: namaster``; built from
+        ``config['surveys']`` if not given. Other window settings are not applied
+        to CMB lensing yet.
 
     Returns
     -------
@@ -85,6 +91,8 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
             sacc_tracer='cmb_convergence', z_source=z_source,
         )
 
+    namaster = (require_namaster(config, namaster, 'general.bandpower_windows: namaster')
+                if bandpower_windows(config) == 'namaster' else None)
     stats = []
     tp_filters = []
 
@@ -104,7 +112,7 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
 
         tracer_combs = stat_keys[key].get('tracer_combs', [])
         ell_edges = parse_array(stat_keys[key]['ell_edges'])
-        ells = np.sqrt(ell_edges[:-1] * ell_edges[1:])
+        ells = band_ells(ell_edges, namaster)
         lmax_cfg = stat_keys[key].get('lmax', None)
 
         for comb in tracer_combs:
@@ -159,12 +167,16 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
             if ignore_sc:
                 ells_here = ells
 
-            S.add_ell_cl(key, tr1, tr2, ells_here, np.zeros(len(ells_here)))
+            if namaster is not None:
+                add_namaster_cl(S, namaster, key, tr1, tr2, ell_edges, len(ells_here))
+            else:
+                S.add_ell_cl(key, tr1, tr2, ells_here, np.zeros(len(ells_here)))
             stats.append(
                 TwoPoint(
                     source0=sources[tr1],
                     source1=sources[tr2],
                     sacc_data_type=key,
+                    normalize_window=namaster is None,
                 )
             )
 

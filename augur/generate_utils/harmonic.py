@@ -8,7 +8,8 @@ from firecrown.likelihood.two_point import TwoPoint
 from augur.utils.firecrown_interface import create_twopoint_filter
 from augur.generate_utils.tracers import get_tracers
 from augur.generate_utils.scale_cuts import parse_combination_scale_cut
-from augur.utils.config_io import parse_array
+from augur.generate_utils.namaster import make_nmt_bin, require_namaster
+from augur.utils.config_io import parse_array, bandpower_windows
 
 
 def _get_scale_cuts(stat_cfg, comb):
@@ -38,7 +39,22 @@ def _get_scale_cuts(stat_cfg, comb):
     return lmax, kmax
 
 
-def add_harmonic_two_point(config, S, sources, dndz, cosmo):
+def band_ells(ell_edges, namaster=None):
+    """Band labels: NaMaster effective multipoles if ``namaster`` is given, else geometric means."""
+    if namaster is None:
+        return np.sqrt(ell_edges[:-1] * ell_edges[1:])
+    return make_nmt_bin(ell_edges, namaster.lmax).get_effective_ells()
+
+
+def add_namaster_cl(S, namaster, data_type, tracer1, tracer2, ell_edges, nbands):
+    """Add the first ``nbands`` bandpowers of a pair, set to zero, with their NaMaster windows."""
+    ell_eff, window = namaster.bandpower_window(tracer1, tracer2, ell_edges, data_type)
+    if nbands < len(ell_eff):
+        window = window.get_section(np.arange(nbands))
+    S.add_ell_cl(data_type, tracer1, tracer2, ell_eff[:nbands], np.zeros(nbands), window=window)
+
+
+def add_harmonic_two_point(config, S, sources, dndz, cosmo, namaster=None):
     """
     Populate a SACC object with harmonic-space (C_ell) two-point data points
     and build the corresponding firecrown ``TwoPoint`` statistics.
@@ -55,6 +71,9 @@ def add_harmonic_two_point(config, S, sources, dndz, cosmo):
         Tracer-name → N(z) object mapping.
     cosmo : pyccl.Cosmology
         Fiducial cosmology (needed for kmax → lmax conversion).
+    namaster : NaMasterWorkspaces, optional
+        NaMaster products for ``general.bandpower_windows: namaster``; built from
+        ``config['surveys']`` if not given.
 
     Returns
     -------
@@ -75,12 +94,14 @@ def add_harmonic_two_point(config, S, sources, dndz, cosmo):
             "applying them to the data vector."
         )
 
-    bandpower = config['general'].get('bandpower_windows', 'None').lower()
+    bandpower = bandpower_windows(config)
+    namaster = (require_namaster(config, namaster, 'general.bandpower_windows: namaster')
+                if bandpower == 'namaster' else None)
 
     for key in stat_cfg:
         tracer_combs = stat_cfg[key]['tracer_combs']
         ell_edges = parse_array(stat_cfg[key]['ell_edges'])
-        ells = np.sqrt(ell_edges[:-1] * ell_edges[1:])  # geometric mean
+        ells = band_ells(ell_edges, namaster)
 
         for comb in tracer_combs:
             lmax, kmax = _get_scale_cuts(stat_cfg[key], comb)
@@ -100,10 +121,6 @@ def add_harmonic_two_point(config, S, sources, dndz, cosmo):
 
             if not ignore_sc_likelihood:
                 # cut_low is the floor of the kept range, not a lower scale cut.
-                # With bandpower windows and the default SUPPORT filter method a
-                # bin is kept only if its whole window lies within
-                # [cut_low, cut_high]; using the lowest bin CENTRE would straddle
-                # its window and silently drop that bin, so we floor at 0.
                 tp_filters.append(
                     create_twopoint_filter(
                         key, tr1, tr2,
@@ -126,16 +143,14 @@ def add_harmonic_two_point(config, S, sources, dndz, cosmo):
                 S.add_ell_cl(key, tr1, tr2,
                              ells_here, np.zeros(len(ells_here)), window=win)
             elif bandpower == 'namaster':
-                raise NotImplementedError(
-                    "NaMaster bandpower windows not yet implemented in Augur generation."
-                )
+                add_namaster_cl(S, namaster, key, tr1, tr2, ell_edges, len(ells_here))
             else:
                 S.add_ell_cl(key, tr1, tr2,
                              ells_here, np.zeros(len(ells_here)))
 
             stats.append(
                 TwoPoint(source0=sources[tr1], source1=sources[tr2],
-                         sacc_data_type=key)
+                         sacc_data_type=key, normalize_window=namaster is None)
             )
 
     return stats, tp_filters

@@ -526,10 +526,12 @@ class NaMasterWorkspaces:
 
         self._workspaces = {}
         self._edges = {}
+        self._windows = {}
         self._fields = {}
         self._cws = {}
         self.origin = {}
         self.cw_origin = {}
+        self.cw_files = {}  # cw key -> FITS file holding its coupling coefficients
 
         self._provided = {}
         for i, entry in enumerate(cfg.get('workspaces') or []):
@@ -614,6 +616,8 @@ class NaMasterWorkspaces:
                     "NmtCovarianceWorkspace.from_fields(..., all_spins=True)."
                 )
         cwsp = self._read_product(source, self._nmt.NmtCovarianceWorkspace, where)
+        if not isinstance(source, self._nmt.NmtCovarianceWorkspace):
+            self.cw_files[_cw_key(*masks)] = os.fspath(source)
         return _cw_key(*masks), cwsp
 
     def _resolve_source(self, source):
@@ -853,17 +857,25 @@ class NaMasterWorkspaces:
         ell_eff : numpy.ndarray
             Mean multipole of each band (``NmtBin.get_effective_ells``).
         window : sacc.BandpowerWindow
-            Windows on ``ell = 0 .. lmax``.
+            Windows on ``ell = 0 .. lmax``, not normalized. Only the same-component
+            block is kept (e.g. EE from EE), which is exact while the theory has no
+            B modes. Pairs with the same masks, spins, component and edges get the
+            same object, so a SACC stores it once.
         """
         key = self.tracer_pair_key(tracer1, tracer2)
-        bins = make_nmt_bin(ell_edges, self.lmax)
-        windows = self._workspace(key, bins, ell_edges).get_bandpower_windows()
         fp = self.footprint
         first = (fp.tracer_mask_name(tracer1), fp.tracer_spin(tracer1))
-        icl = _component_index(data_type, windows.shape[0], swapped=first != key[0])
-        weights = windows[icl, :, icl, :].T
-        return bins.get_effective_ells(), sacc.BandpowerWindow(np.arange(weights.shape[0]),
-                                                               weights)
+        ncls = _N_SPIN_COMPONENTS[key[0][1]] * _N_SPIN_COMPONENTS[key[1][1]]
+        icl = _component_index(data_type, ncls, swapped=first != key[0])
+        cache_key = (key, icl, tuple(np.asarray(ell_edges, dtype=float).ravel()))
+        if cache_key not in self._windows:
+            bins = make_nmt_bin(ell_edges, self.lmax)
+            windows = self._workspace(key, bins, ell_edges).get_bandpower_windows()
+            weights = windows[icl, :, icl, :].T
+            self._windows[cache_key] = (
+                bins.get_effective_ells(),
+                sacc.BandpowerWindow(np.arange(weights.shape[0]), weights))
+        return self._windows[cache_key]
 
     # ---- covariance workspaces ---------------------------------------------
 
@@ -914,6 +926,7 @@ class NaMasterWorkspaces:
         cwsp = self._nmt.NmtCovarianceWorkspace()
         if path is not None and os.path.isfile(path) and not self.recompute:
             cwsp.read_from(path)
+            self.cw_files[key] = path
             return cwsp, 'cache'
 
         logger.info("Computing NaMaster covariance workspace for masks %s, lmax %d",
@@ -923,6 +936,7 @@ class NaMasterWorkspaces:
         if path is not None:
             os.makedirs(self.cache_dir, exist_ok=True)
             cwsp.write_to(path)
+            self.cw_files[key] = path
             self._record(path, {'kind': 'covariance', 'masks': list(key), 'mask_hashes': ids,
                                 'kwargs': self.covariance_kwargs})
         return cwsp, 'computed'
@@ -975,3 +989,19 @@ def load_namaster(config, footprint=None):
     if footprint is None or not footprint.namaster_enabled:
         return None
     return NaMasterWorkspaces(footprint)
+
+
+def require_namaster(config, namaster=None, needed_by='NaMaster'):
+    """
+    ``namaster`` if given, else :func:`load_namaster` of ``config``.
+
+    Raises
+    ------
+    ValueError
+        If neither is available; ``needed_by`` names the setting in the message.
+    """
+    namaster = namaster if namaster is not None else load_namaster(config)
+    if namaster is None:
+        raise ValueError(f"{needed_by} needs a surveys.footprint.namaster section "
+                         "(it may be empty).")
+    return namaster

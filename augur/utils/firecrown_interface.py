@@ -15,12 +15,12 @@ from firecrown.ccl_factory import (
     CAMBExtraParams,
     PoweSpecAmplitudeParameter,
 )
-from firecrown.metadata_types import Galaxies, CMB
+from firecrown.metadata_types import Galaxies, CMB, TwoPointFilterMethod
 from firecrown.data_functions import TwoPointBinFilterCollection, TwoPointBinFilter
 from copy import deepcopy
 import warnings
 
-from augur.utils.config_io import validate_amplitude_parameter
+from augur.utils.config_io import validate_amplitude_parameter, bandpower_windows
 
 TRANSFER_FUNCTION_REGISTRY = {
     "boltzmann_camb": CCLPureModeTransferFunction.BOLTZMANN_CAMB,
@@ -387,6 +387,8 @@ def load_likelihood_from_yaml(config, ccl_factory, S, filters=[]):
                                 data_source=DataSourceSacc(
                                     sacc_data_file=S,
                                     filters=tpbfc,
+                                    # NaMaster windows are not normalized.
+                                    normalize_window=bandpower_windows(config) != 'namaster',
                                     ),
                                 )
     lk = two_point_experiment.make_likelihood()
@@ -394,7 +396,16 @@ def load_likelihood_from_yaml(config, ccl_factory, S, filters=[]):
     return lk
 
 
-def create_twopoint_filter(combo_name, tr1, tr2, cut_low, cut_high):
+def create_twopoint_filter(combo_name, tr1, tr2, cut_low, cut_high,
+                           method=TwoPointFilterMethod.LABEL):
+    """
+    Firecrown filter keeping the bins of a pair whose ell (or theta) label is within the cuts.
+
+    ``LABEL`` filters windowed bandpowers by their label, the rule used to choose which
+    bands the data vector stores. Firecrown's default, ``SUPPORT``, would instead need
+    99.9% of a window's weight inside the cut, which NaMaster windows (and the last
+    stored top-hat band) do not have. Unwindowed and real-space data ignore ``method``.
+    """
     info = TP_FILTER_REGISTRY.get(combo_name, None)
     if info is None:
         raise ValueError(f"Unknown two point combination '{combo_name}'")
@@ -406,5 +417,6 @@ def create_twopoint_filter(combo_name, tr1, tr2, cut_low, cut_high):
                 measurement2=m2,
                 lower=cut_low,
                 upper=cut_high,
+                method=method,
             )
     return filter

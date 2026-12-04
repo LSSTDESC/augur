@@ -77,12 +77,19 @@ def extract_x_and_windows(S, data_type, tracer1, tracer2):
     """Return ``(x_values, window_or_None)`` from a placeholder SACC.
 
     For harmonic data types this returns (ell, bandpower_window),
-    for real-space it returns (theta, None).
+    for real-space it returns (theta, None). A window whose columns are exactly
+    this pair's points is returned as the stored object rather than a copy, so
+    pairs that share it (NaMaster windows) are still written to file once.
     """
     space = classify_data_type(data_type)
     if space == 'harmonic':
-        idx = S.indices(tracers=(tracer1, tracer2))
+        idx = S.indices(data_type=data_type, tracers=(tracer1, tracer2))
         window = S.get_bandpower_windows(idx)
+        if window is not None:
+            stored = S.data[idx[0]].tags['window']
+            if stored.nv == len(idx) and all(S.data[i].tags['window_ind'] == j
+                                             for j, i in enumerate(idx)):
+                window = stored
         x_vals, _ = S.get_ell_cl(data_type, tracer1, tracer2)
         return x_vals, window
     if space == 'real_space':

@@ -1,17 +1,21 @@
+import itertools
 import logging
 import os
 import shutil
 import tempfile
 import warnings
 
+import healpy as hp
 import numpy as np
 import pyccl as ccl
+from astropy.io import fits
 from tjpcov.covariance_gaussian_fsky import FourierGaussianFsky
 from tjpcov.covariance_fourier_gaussian_nmt import FourierGaussianNmt
+from tjpcov.covariance_fourier_ssc import FourierSSCHaloModel
 from tjpcov.covariance_cluster_counts_gaussian import ClusterCountsGaussian as BaseClusterGaussian
 from tjpcov.covariance_cluster_counts_ssc import ClusterCountsSSC as BaseClusterSSC
 from augur.utils.config_io import parse_array
-from augur.generate_utils.namaster import make_nmt_bin, tracer_probe
+from augur.generate_utils.namaster import make_nmt_bin, tracer_probe, _cw_key
 
 logger = logging.getLogger(__name__)
 
@@ -490,6 +494,91 @@ def _has_field(tracer_name):
     return True
 
 
+# NaMaster's coupling-coefficient selection (src/utils.c): index into
+# (xi00, xi02, xi22p, xi22m, -xi22m, 0) for one component term of a block.
+_XI_NAMES = ('XI00', 'XI02', 'XI22P', 'XI22M')
+_COVAR_INDICES = (1, 3, 2, 5, 2, 1, 5, 2, 3, 5, 1, 3, 5, 3, 2, 1)
+
+
+def _coupling_index(nma, nmb, ia1, ib1, ia2, ib2):
+    if nma == 1 and nmb == 1:
+        return 0
+    if nma == 1:
+        return 0 if ib1 == ib2 else 5
+    if nmb == 1:
+        return 0 if ia1 == ia2 else 5
+    return _COVAR_INDICES[ib2 + 2 * ia2 + 4 * (ib1 + 2 * ia1)]
+
+
+def _pair_index(na, nc, nb, nd, ia1, ia2, ic1, ic2, ib1, ib2, id1, id2):
+    i1 = _coupling_index(na, nc, ia1, ic1, ia2, ic2)
+    i2 = _coupling_index(nb, nd, ib1, id1, ib2, id2)
+    pair = {i1, i2}
+    if pair == {0}:
+        return 0
+    if pair == {0, 1}:
+        return 1
+    if pair == {1}:
+        return 2
+    if pair == {2, 3}:
+        return 3
+    if pair in ({2}, {3}):
+        return 4
+    return 5
+
+
+def nmt_gaussian_covariance(xi, spins, cl_ac, cl_ad, cl_bc, cl_bd, bins, inv_a, inv_b):
+    """
+    ``pymaster.gaussian_covariance`` (decoupled bandpowers) as matrix products.
+
+    NaMaster sums its coupling coefficients over every multipole pair of every band
+    pair in a scalar loop; each term here is the bilinear form ``(B u) xi (B v)^T``
+    for binning matrix ``B``, which BLAS does an order of magnitude faster.
+
+    Parameters
+    ----------
+    xi : dict
+        ``{'1122': [xi00, xi02, xi22p, xi22m], '1221': [...]}``, each (lmax+1)^2,
+        as stored in a covariance workspace file.
+    spins : sequence of int
+        Spins of fields a, b, c, d (block of C_ab with C_cd).
+    cl_ac, cl_ad, cl_bc, cl_bd : array
+        Coupled-and-normalised spectra, as for ``pymaster.gaussian_covariance``.
+    bins : array
+        Binning matrix, (n_bands, lmax+1).
+    inv_a, inv_b : array
+        Inverse binned mode-coupling matrices of C_ab and C_cd.
+    """
+    na, nb, nc, nd = (2 if s else 1 for s in spins)
+    nband = bins.shape[0]
+    cls = {'ac': cl_ac, 'ad': cl_ad, 'bc': cl_bc, 'bd': cl_bd}
+    left = {}
+
+    def term(half, k, u, iu, v, iv):
+        """sum_{la, lb} B[:, la] B[:, lb] xi_k(la, lb) u(la) v(lb)"""
+        if k == 5 or not cls[u][iu].any() or not cls[v][iv].any():
+            return 0.
+        sign, k = (-1., 3) if k == 4 else (1., k)
+        key = (half, k, u, iu)
+        if key not in left:
+            left[key] = (bins * cls[u][iu]) @ xi[half][k]
+        return sign * (left[key] * cls[v][iv]) @ bins.T
+
+    cov = np.zeros((nband, na * nb, nband, nc * nd))
+    for ia, ib, ic, id_ in itertools.product(range(na), range(nb), range(nc), range(nd)):
+        acc = np.zeros((nband, nband))
+        for iap, ibp, icp, idp in itertools.product(range(na), range(nb), range(nc), range(nd)):
+            ac, bd = icp + nc * iap, idp + nd * ibp
+            k = _pair_index(na, nc, nb, nd, ia, iap, ic, icp, ib, ibp, id_, idp)
+            acc += 0.5 * (term('1122', k, 'ac', ac, 'bd', bd) + term('1122', k, 'bd', bd, 'ac', ac))
+            ad, bc = idp + nd * iap, icp + nc * ibp
+            k = _pair_index(na, nd, nb, nc, ia, iap, id_, idp, ib, ibp, ic, icp)
+            acc += 0.5 * (term('1221', k, 'ad', ad, 'bc', bc) + term('1221', k, 'bc', bc, 'ad', ad))
+        cov[:, ib + nb * ia, :, id_ + nd * ic] = acc
+    cov = cov.reshape(nband * na * nb, nband * nc * nd)
+    return inv_a @ cov @ inv_b.T
+
+
 class TJPCovNmt(FourierGaussianNmt):
     """
     TJPCov's ``FourierGaussianNmt`` using a :class:`NaMasterWorkspaces` object.
@@ -502,6 +591,10 @@ class TJPCovNmt(FourierGaussianNmt):
     ``tjpcov.noise_coupled[tracer]`` (anything :func:`load_noise_cl` reads) where
     given, else the white-noise value ``N * mean(mask**2)``, which gives exactly
     TJPCov's uncoupled-noise covariance.
+
+    Blocks whose covariance workspace has a file (``namaster.cw_files``) are computed
+    here, with each fiducial C_ell computed once and :func:`nmt_gaussian_covariance`;
+    the rest go to TJPCov.
 
     TJPCov saves each block to its output directory and reloads it by tracer name
     on later runs, so unless an ``outdir`` is given this class uses a temporary
@@ -539,6 +632,12 @@ class TJPCovNmt(FourierGaussianNmt):
             self.ell_edges = np.asarray(ell_edges, dtype=float)
             self._concise_sacc = None
             self._check_all_bands()
+            self._ells = np.arange(namaster.lmax + 1)
+            self._cls, self._xis, self._inv_mcm = {}, {}, {}
+            bins = self.binning_info
+            self._bins = np.zeros((bins.get_n_bands(), self._ells.size))
+            for b in range(bins.get_n_bands()):
+                self._bins[b, bins.get_ell_list(b)] = bins.get_weight_list(b)
 
             ells = np.arange(namaster.lmax + 1)
             noise, coupled = _set_cmb_noise(self, ells)
@@ -598,9 +697,86 @@ class TJPCovNmt(FourierGaussianNmt):
             self._concise_sacc = super().get_sacc_with_concise_dtypes()
         return self._concise_sacc
 
+    def angular_cl(self, tracer1, tracer2):
+        """Fiducial C_ell of two tracers on every multipole, computed once."""
+        key = tuple(sorted((tracer1, tracer2)))
+        if key not in self._cls:
+            tracers = self.get_tracer_info()[0]
+            self._cls[key] = ccl.angular_cl(self.get_cosmology(), tracers[key[0]],
+                                            tracers[key[1]], self._ells)
+        return self._cls[key]
+
+    def _xi(self, mask_names):
+        """Coupling coefficients of a covariance workspace, from its file (or None)."""
+        key = _cw_key(*mask_names)
+        if key not in self._xis:
+            path, xi = self.namaster.cw_files.get(key), None
+            if path is not None:
+                with fits.open(path) as hdul:
+                    names = {h.name for h in hdul}
+                    if all(f'{n}_1221' in names for n in _XI_NAMES):
+                        xi = {half: [np.array(hdul[f'{n}_{half}'].data, dtype=np.float64)
+                                     for n in _XI_NAMES] for half in ('1122', '1221')}
+            self._xis[key] = xi
+        return self._xis[key]
+
+    def _inverse_mcm(self, w):
+        """Inverse binned mode-coupling matrix of ``w``, from decoupling unit bandpowers."""
+        if id(w) not in self._inv_mcm:
+            ncls, nband = w.wsp.ncls, self._bins.shape[0]
+            inv = np.zeros((ncls * nband, ncls * nband))
+            for b, c in itertools.product(range(nband), range(ncls)):
+                unit = np.zeros((ncls, self._ells.size))
+                unit[c] = self._bins[b] > 0  # bins to 1 in band b (weights sum to 1)
+                inv[:, ncls * b + c] = w.decouple_cell(unit).T.ravel()
+            self._inv_mcm[id(w)] = (w, inv)  # holding w keeps its id unique
+        return self._inv_mcm[id(w)][1]
+
+    def get_covariance_block(self, tracer_comb1, tracer_comb2, use_coupled_noise=True,
+                             coupled=False, cache=None, clobber=False):
+        tr = dict(zip((1, 2, 3, 4), (*tracer_comb1, *tracer_comb2)))
+        mn = self.get_mask_names_dict(tr)
+        xi = self._xi([mn[i] for i in range(1, 5)])
+        if xi is None or coupled or cache or not use_coupled_noise:
+            return super().get_covariance_block(tracer_comb1, tracer_comb2, use_coupled_noise,
+                                                coupled, cache, clobber)
+        # As FourierGaussianNmt.get_covariance_block, with coupled noise.
+        s = self.get_tracers_spin_dict(tr)
+        m = self.get_masks_dict(tr, {})
+        w = self.get_workspaces_dict(tr, self.binning_info)
+        noise = self.get_tracer_info(return_noise_coupled=True)[2]
+        cl_cov, signal = {}, False
+        for i in (13, 24, 14, 23):
+            a, b = divmod(i, 10)
+            cl = np.zeros((self.get_tracer_comb_ncell((tr[a], tr[b])), self._ells.size))
+            nl = np.zeros_like(cl)
+            cl[0] = self.angular_cl(tr[a], tr[b])
+            signal |= bool(cl[0].any())
+            if tr[a] == tr[b]:
+                nl[0] = nl[-1] = noise[tr[a]]
+                if s[a] == 2:
+                    nl[0, :2] = nl[-1, :2] = 0
+            cl_cov[i] = self.get_cl_for_cov(cl, nl, m[a], m[b], w[i], nl_is_cp=True)
+        if not signal:
+            nbpw = self.get_nbpw()
+            return np.zeros((self.get_tracer_comb_ncell(tracer_comb1) * nbpw,
+                             self.get_tracer_comb_ncell(tracer_comb2) * nbpw))
+        return nmt_gaussian_covariance(xi, [s[i] for i in range(1, 5)], cl_cov[13], cl_cov[14],
+                                       cl_cov[23], cl_cov[24], self._bins,
+                                       self._inverse_mcm(w[12]), self._inverse_mcm(w[34]))
+
+    def missing_cls(self, pairs):
+        """Tracer pairs whose C_ell the blocks of ``pairs`` need and that are not yet computed."""
+        need = set()
+        for comb1, comb2 in pairs:
+            t1, t2, t3, t4 = (*comb1, *comb2)
+            need |= {tuple(sorted(p)) for p in ((t1, t3), (t2, t4), (t1, t4), (t2, t3))}
+        return sorted(need - set(self._cls))
+
     def precompute(self, pairs):
         """
-        Build every workspace and covariance workspace needed by ``pairs``.
+        Build every workspace, covariance workspace, coupling coefficient and inverse
+        coupling matrix needed by ``pairs``.
 
         Call this before forking workers, which would otherwise each build (and
         discard) their own copies.
@@ -609,9 +785,12 @@ class TJPCovNmt(FourierGaussianNmt):
         for comb1, comb2 in pairs:
             tracer_names = dict(zip((1, 2, 3, 4), (*comb1, *comb2)))
             if all(t in self.mask_names for t in tracer_names.values()):
-                self.get_workspaces_dict(tracer_names, self.binning_info)
-                names = self.get_mask_names_dict(tracer_names)
-                self.namaster.covariance_workspace_from_masks(*(names[i] for i in range(1, 5)))
+                w = self.get_workspaces_dict(tracer_names, self.binning_info)
+                names = [self.get_mask_names_dict(tracer_names)[i] for i in range(1, 5)]
+                self.namaster.covariance_workspace_from_masks(*names)
+                if self._xi(names) is not None:
+                    self._inverse_mcm(w[12])
+                    self._inverse_mcm(w[34])
 
     def cleanup(self):
         """Remove the temporary output directory, if this object made one."""
@@ -624,6 +803,137 @@ class TJPCovNmt(FourierGaussianNmt):
 
     def __exit__(self, *exc):
         self.cleanup()
+
+
+class TJPCovSSC(FourierSSCHaloModel):
+    """
+    TJPCov's halo-model super-sample covariance of the galaxy C_ell.
+
+    With ``namaster``, sigma2_B comes from the power spectrum of the masks as NaMaster
+    uses them (apodized), computed once per pair of mask products. Without it, sigma2_B
+    is that of a disc with ``tjpcov.fsky`` (TJPCov's FourierSSCHaloModelFsky).
+
+    Blocks are TJPCov's, but its halo-model trispectrum (CCL's
+    ``halomod_Tk3D_SSC_linear_bias``) is rebuilt here from two response terms computed
+    once, instead of from new halo-model integrals in every block, and no block files are
+    written.
+    """
+
+    def __init__(self, config, namaster=None):
+        tj = dict(config['tjpcov'])
+        if namaster is not None:
+            names = {t: namaster.footprint.tracer_mask_name(t)
+                     for t in tj['sacc_file'].tracers if _has_field(t)}
+            tj['mask_names'] = names
+            tj['mask_file'] = {t: namaster.footprint.mask(n) for t, n in names.items()}
+        elif tj.get('fsky') is None:
+            raise ValueError("The f_sky super-sample covariance needs cov_options.fsky.")
+        super().__init__(dict(config, tjpcov=tj))
+        self.namaster = namaster
+        self._mask_wl, self._responses, self._unit_bias = {}, None, {}
+
+    def mask_wl(self, tr):
+        """(2 ell + 1) C_ell of the masks m1 m2 and m3 m4, normalized as in TJPCov."""
+        names = [self.get_mask_names_dict(tr)[i] for i in range(1, 5)]
+        key = tuple(sorted([tuple(sorted(names[:2])), tuple(sorted(names[2:]))]))
+        if key not in self._mask_wl:
+            m = self.get_masks_dict(tr, {})
+            m12, m34 = m[1] * m[2], m[3] * m[4]
+            area = hp.nside2pixarea(hp.npix2nside(m12.size))
+            wl = hp.alm2cl(hp.map2alm(m12), hp.map2alm(m34))
+            wl *= 2 * np.arange(wl.size) + 1
+            self._mask_wl[key] = wl / (np.sum(m12) * np.sum(m34) * area ** 2)
+        return self._mask_wl[key]
+
+    def _get_sigma2_B(self, cosmo, a_arr, tr=None):
+        if self.namaster is None:
+            return ccl.sigma2_B_disc(cosmo, a_arr=a_arr, fsky=self.config['tjpcov']['fsky'])
+        return ccl.sigma2_B_from_mask(cosmo, a_arr=a_arr, mask_wl=self.mask_wl(tr))
+
+    def responses(self):
+        """
+        The two halo-model terms of the response of P(k) to a background mode, on CCL's
+        P(k) spline grid: for a pair with biases b1, b2 (b = 1 for shear) it is
+        b1 b2 (A - (n1 b1 + n2 b2) B), with n = 1 for number counts (as in CCL).
+        """
+        if self._responses is None:
+            cosmo = self.get_cosmology()
+            md = ccl.halos.MassDef200m  # TJPCov's halo model
+            hmc = ccl.halos.HMCalculator(mass_function=ccl.halos.MassFuncTinker08(mass_def=md),
+                                         halo_bias=ccl.halos.HaloBiasTinker10(mass_def=md),
+                                         mass_def=md)
+            prof = ccl.halos.HaloProfileNFW(
+                mass_def=md, concentration=ccl.halos.ConcentrationDuffy08(mass_def=md),
+                fourier_analytic=True)
+            prof_2pt = ccl.halos.Profile2pt()
+            lk, a_arr = cosmo.get_pk_spline_lk(), cosmo.get_pk_spline_a()
+            k, pk2d = np.exp(lk), cosmo.parse_pk(None)
+            A, B = np.zeros((a_arr.size, k.size)), np.zeros((a_arr.size, k.size))
+            for i, a in enumerate(a_arr):  # as ccl.halos.halomod_Tk3D_SSC_linear_bias
+                norm = prof.get_normalization(cosmo, a, hmc=hmc) ** 2
+                pk = pk2d(k, a)
+                A[i] = ((47 / 21 - pk2d(k, a, derivative=True) / 3) * pk
+                        + hmc.I_1_2(cosmo, k, a, prof, prof2=prof, prof_2pt=prof_2pt) / norm)
+                B[i] = pk + hmc.I_0_2(cosmo, k, a, prof, prof2=prof, prof_2pt=prof_2pt) / norm
+            self._responses = (a_arr, lk, A, B)
+        return self._responses
+
+    def _number_counts_tracer(self, name):
+        """Unit-bias number-counts tracer (TJPCov's SSC passes the bias separately)."""
+        if name not in self._unit_bias:
+            t = self.io.get_sacc_file().tracers[name]
+            self._unit_bias[name] = ccl.NumberCountsTracer(
+                self.get_cosmology(), has_rsd=False, dndz=(t.z, t.nz),
+                bias=(t.z, np.ones_like(t.z)))
+        return self._unit_bias[name]
+
+    def get_covariance_block(self, tracer_comb1, tracer_comb2, integration_method=None,
+                             include_b_modes=True):
+        # As FourierSSCHaloModel.get_covariance_block, with the trispectrum from responses().
+        if integration_method is None:
+            integration_method = self.ssc_conf.get("integration_method", "qag_quad")
+        tr = dict(zip((1, 2, 3, 4), (*tracer_comb1, *tracer_comb2)))
+        cosmo = self.get_cosmology()
+        sacc_file = self.io.get_sacc_file()
+        a_survey = self._get_a_arr_survey(cosmo)
+        z_max = [sacc_file.tracers[tr[i]].z.max() for i in range(1, 5)
+                 if self._has_galaxy_nz(sacc_file.tracers[tr[i]])]
+        z_max = np.min(z_max) if z_max else np.max(1 / a_survey - 1)
+        sel = 1 / a_survey < z_max + 1
+        sel[np.sum(~sel) - 1] = True
+        a = a_survey[sel]
+
+        tracers = dict(self.get_tracer_info()[0])
+        bias, nc = {}, {}
+        for i in range(1, 5):
+            bias[i] = self.bias_lens.get(tr[i], 1)
+            nc[i] = (sacc_file.tracers[tr[i]].quantity == "galaxy_density") or ("lens" in tr[i])
+            if nc[i]:
+                tracers[tr[i]] = self._number_counts_tracer(tr[i])
+        a_arr, lk, A, B = self.responses()
+        resp = [bias[i] * bias[j] * (A - (nc[i] * bias[i] + nc[j] * bias[j]) * B)
+                for i, j in ((1, 2), (3, 4))]
+        tk3d = ccl.Tk3D(a_arr=a_arr, lk_arr=lk, pk1_arr=resp[0], pk2_arr=resp[1],
+                        extrap_order_lok=1, extrap_order_hik=1, is_logt=False)
+        ell = self.get_ell_eff()
+        cov_ssc = ccl.covariances.angular_cl_cov_SSC(
+            cosmo, tracer1=tracers[tr[1]], tracer2=tracers[tr[2]], tracer3=tracers[tr[3]],
+            tracer4=tracers[tr[4]], ell=ell, t_of_kk_a=tk3d,
+            sigma2_B=(a, self._get_sigma2_B(cosmo, a, tr=tr)),
+            integration_method=integration_method).T  # CCL's is Cov(ell2, ell1)
+        if not include_b_modes:
+            return cov_ssc
+        n1, n2 = (self.get_tracer_comb_ncell(c) for c in (tracer_comb1, tracer_comb2))
+        cov_full = np.zeros((ell.size, n1, ell.size, n2))
+        cov_full[:, 0, :, 0] = cov_ssc
+        return cov_full.reshape((ell.size * n1, ell.size * n2))
+
+    def precompute(self, pairs):
+        """Responses and mask power spectra of every block in ``pairs``, before forking."""
+        self.responses()
+        if self.namaster is not None:
+            for comb1, comb2 in pairs:
+                self.mask_wl(dict(zip((1, 2, 3, 4), (*comb1, *comb2))))
 
 
 class TJPCovClusterGaus(BaseClusterGaussian):

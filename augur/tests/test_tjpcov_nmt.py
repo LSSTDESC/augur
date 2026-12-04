@@ -53,14 +53,16 @@ def _tjpcov_config(S, **extra):
     return {'tjpcov': tj}
 
 
-@pytest.fixture
-def namaster(tmp_path):
+@pytest.fixture(params=[False, True], ids=['tjpcov', 'fast'])
+def namaster(tmp_path, request):
+    """Without a cache, covariance workspaces have no file and TJPCov computes the blocks."""
     files = {'wide': tmp_path / 'wide.fits', 'small': tmp_path / 'small.fits'}
     hp.write_map(str(files['wide']), _cap(100), dtype=np.float64)
     hp.write_map(str(files['small']), _cap(60), dtype=np.float64)
     return nm.load_namaster({'surveys': {
         'footprint': {'masks': {k: {'file': str(v)} for k, v in files.items()},
-                      'namaster': {}},
+                      'namaster': {'cache_dir': str(tmp_path / 'cache')} if request.param
+                      else {}},
         'sources': {'mask': 'wide'}, 'lenses': {'mask': 'wide'},
         'cmb_lensing': {'mask': 'small'},
     }})
@@ -100,14 +102,16 @@ def test_matches_upstream_tjpcov(tmp_path, namaster):
                 assert np.allclose(mine, theirs, rtol=1e-12, atol=0), (comb1, comb2)
             shear = calc.get_covariance_block_for_sacc(('src0', 'src0'), ('src0', 'src0'))
             written = os.listdir(outdir)
+            fast = all(xi is not None for xi in calc._xis.values())
 
     # E and B of src0 x src0 are both present, and BB-BB is non-zero.
     nb = len(EDGES) - 1
     assert shear.shape == (2 * nb, 2 * nb)
     assert np.all(np.diag(shear)[nb:] > 0)
 
-    # Only TJPCov's block files were written (no workspace files), and they are gone.
-    assert written and all(f.startswith('cov_') for f in written)
+    # Only TJPCov's block files were written (none on the fast path), and they are gone.
+    assert fast == bool(namaster.cache_dir) and bool(written) != fast
+    assert all(f.startswith('cov_') for f in written)
     assert not os.path.exists(outdir)
     assert set(namaster.origin.values()) == {'computed'}
 
