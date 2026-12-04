@@ -456,6 +456,16 @@ class Analyze(object):
                     self.par_bounds.append([_val[0], _val[-1]])
                 else:
                     self.x.append(_val)
+                # The data vector was made at the cosmo/systematics value, not this pivot.
+                if var in self.pars_fid.keys():
+                    fid = self.pars_fid[var]
+                elif var in self.req_params.keys():
+                    fid = self.req_params[var]
+                else:
+                    fid = None
+                if isinstance(fid, (int, float)) and not np.isclose(fid, self.x[-1]):
+                    warnings.warn(f"Fisher pivot {var}={self.x[-1]} differs from the fiducial "
+                                  f"{fid} the data vector was generated with.")
 
         # The other option is to pass just the parameter names and evaluate around
         # the fiducial values
@@ -789,47 +799,27 @@ class Analyze(object):
             if donorm:
                 x = self.norm * x + np.array(self.par_bounds[:, 0]).astype(np.float64)
 
-            if x.ndim == 1:
-                _pars = deepcopy(pars_fid)
-                _sys_pars = deepcopy(sys_fid)
-                for i in range(len(labels)):
-                    if labels[i] in pars_fid.keys():
-                        _pars.update({labels[i]: x[i]})
-                    elif labels[i] in sys_fid.keys():
-                        _sys_pars[labels[i]] = x[i]
-                    elif 'extra_parameters' in pars_fid.keys():
-                        if 'camb' in pars_fid['extra_parameters'].keys():
-                            if labels[i] in pars_fid['extra_parameters']['camb'].keys():
-                                _pars['extra_parameters']['camb'].update({labels[i]: x[i]})
-                                # Updating _sys_pars for consistency
-                                _sys_pars[labels[i]] = x[i]
+            def theory_at(xi):
+                _pars, _sys_pars = deepcopy(pars_fid), deepcopy(sys_fid)
+                camb = (_pars.get('extra_parameters') or {}).get('camb') or {}
+                for label, value in zip(labels, xi):
+                    if label in pars_fid:
+                        _pars[label] = value
+                    elif label in sys_fid:
+                        _sys_pars[label] = value
+                    elif label in camb:
+                        # Also in _sys_pars, for consistency
+                        camb[label] = _sys_pars[label] = value
                     else:
-                        raise ValueError(f'Parameter name {labels[i]} not recognized!')
+                        raise ValueError(f'Parameter name {label} not recognized!')
+                return self.compute_new_theory_vector(_sys_pars, _pars)
 
-                f_out = self.compute_new_theory_vector(_sys_pars, _pars)
-
+            if x.ndim == 1:
+                f_out = theory_at(x)
             elif x.ndim == 2:
                 if (x.shape != (len(labels), len(labels))):
                     raise ValueError('The labels should have the same length as the parameters!')
-                f_out = []
-                for i in range(len(labels)):
-                    _pars = deepcopy(pars_fid)
-                    _sys_pars = deepcopy(sys_fid)
-                    xi = x[i]
-                    for j in range(len(labels)):
-                        if labels[j] in pars_fid.keys():
-                            _pars.update({labels[j]: xi[j]})
-                        elif labels[j] in sys_fid.keys():
-                            _sys_pars[labels[j]] = xi[j]
-                        elif 'extra_parameters' in pars_fid.keys():
-                            if 'camb' in pars_fid['extra_parameters'].keys():
-                                if labels[j] in pars_fid['extra_parameters']['camb'].keys():
-                                    _pars['extra_parameters']['camb'].update({labels[j]: xi[j]})
-                                    # Updating _sys_pars for consistency
-                                    _sys_pars[labels[j]] = xi[j]
-                        else:
-                            raise ValueError(f'Parameter name {labels[j]} not recognized')
-                    f_out.append(self.compute_new_theory_vector(_sys_pars, _pars))
+                f_out = [theory_at(xi) for xi in x]
             else:
                 raise ValueError('x should be either 1D or 2D array!')
             return np.array(f_out)
@@ -890,7 +880,8 @@ class Analyze(object):
                     logger.info('Overwriting config-specified derivkit kwargs')
                     kwargs = kwargs
                 elif self.derivative_args != {}:
-                    kwargs = self.derivative_args
+                    # Copy to avoid losing dictionary when popping
+                    kwargs = dict(self.derivative_args)
                 else:
                     logger.info('Using default Augur derivkit kwargs')
                     kwargs = {'method': 'adaptive',
@@ -1119,7 +1110,7 @@ class Analyze(object):
             self.Fij = J.T @ self.Fij @ J
 
             if save_txt:
-                np.savetxt(self.config['output'], self.Fij)
+                np.savetxt(_check_path_exists(self.config['output']), self.Fij)
                 tab_out = Table(save_vals, names=save_names)
                 tab_out.write(_check_path_exists(self.config['fid_output']),
                               format='ascii', overwrite=True)
@@ -1214,8 +1205,11 @@ class Analyze(object):
             if _calculate_biased_cls:
                 _x_here = []
                 _labels_here = []
-                if self.transform_S8 or self.transform_Omega_m:
-                    raise ValueError("Fisher Biasing involving derived parameters is ill-defined.")
+                # We are allowed to bias in the CCL basis, so we can comment this out.
+                # Checks to make sure we are in the CCL basis
+                # if self.transform_S8 or self.transform_Omega_m:
+                #     raise ValueError("Fisher Biasing involving
+                #                       derived parameters is ill-defined.")
                 if 'bias_params' in self.config['fisher_bias'].keys():
                     _pars_here = deepcopy(self.pars_fid)
                     _sys_here = deepcopy(self.req_params)

@@ -12,7 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.11']
+        python-version: ['3.12']
+        # The oldest supported firecrown and the newest conda-forge release.
+        firecrown-version: ['1.16.0', 'latest']
 
     steps:
     - uses: conda-incubator/setup-miniconda@v3
@@ -30,7 +32,11 @@ jobs:
       shell: bash -l {0}
       run: |
         conda env update -q -v -n forecasting -f augur/environment.yml
+        if [ "${{ matrix.firecrown-version }}" != latest ]; then
+          conda install -q -y -n forecasting -c conda-forge "firecrown=${{ matrix.firecrown-version }}"
+        fi
         conda activate forecasting
+        python -c "import firecrown; print('firecrown', firecrown.__version__)"
         cd augur
         python -m pip install --no-deps --editable .
 

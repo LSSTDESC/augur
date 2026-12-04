@@ -2,17 +2,16 @@
 
 import numpy as np
 
-from augur.tracers.two_point import ZDist, LensSRD2018, SourceSRD2018, ZDistFromFile
+from augur.tracers.two_point import LensSRD2018, SourceSRD2018, ZDistFromFile
 from augur.utils.config_io import parse_array
 
 import firecrown.likelihood.weak_lensing as wl
 import firecrown.likelihood.number_counts as nc
 
-implemented_nzs = [ZDist, LensSRD2018, SourceSRD2018, ZDistFromFile]
+implemented_nzs = [LensSRD2018, SourceSRD2018, ZDistFromFile]
 
 # Safe registry for N(z) classes - maps string names to actual classes
 NZ_CLASS_REGISTRY = {
-    'ZDist': ZDist,
     'LensSRD2018': LensSRD2018,
     'SourceSRD2018': SourceSRD2018,
     'ZDistFromFile': ZDistFromFile,
@@ -21,6 +20,11 @@ NZ_CLASS_REGISTRY = {
 
 def get_nz_class(class_name):
     """Safely get N(z) class from registry."""
+    if class_name == 'ZDist':
+        raise NotImplementedError(
+            "Nz_type 'ZDist' is a base class, reserved for future development"
+            " (e.g. user-defined n(z) functions.)"
+            f"Available classes: {list(NZ_CLASS_REGISTRY.keys())}")
     if class_name not in NZ_CLASS_REGISTRY:
         raise ValueError(f"Unknown N(z) class '{class_name}'. \
                          Available classes: {list(NZ_CLASS_REGISTRY.keys())}")
@@ -29,11 +33,11 @@ def get_nz_class(class_name):
 
 def get_tracers(statistic, comb):
     """
-    Map a galaxy two-point statistic and bin pair to SACC tracer names.
+    Map a two-point statistic and bin combination to SACC tracer names.
 
-    This helper is intentionally limited to galaxy source/lens two-point
-    observables used by harmonic and real-space 2pt generation. CMB-lensing
-    and cluster-count probe modules define their own tracer mapping rules.
+    Covers galaxy source/lens pairs (two bins) and CMB lensing: ``cmb_convergence_*``
+    takes an empty combination and ``cmbGalaxy_*`` a single galaxy bin. Cluster-count
+    probes define their own tracer mapping.
 
     Parameters
     ----------
@@ -51,11 +55,20 @@ def get_tracers(statistic, comb):
     """
     stat_lower = str(statistic).lower()
 
-    if 'cmb' in stat_lower or 'cluster' in stat_lower:
+    if stat_lower.startswith('cmb_convergence'):
+        if len(comb) != 0:
+            raise ValueError(f"For {statistic} use empty tracer combinations: tracer_combs: [[]]")
+        return 'cmb_convergence', 'cmb_convergence'
+    if stat_lower.startswith('cmbgalaxy'):
+        if len(comb) != 1:
+            raise ValueError(f"For {statistic} use single-bin combos, e.g. [[0], [1], ...]")
+        family = 'lens' if 'convergencedensity' in stat_lower else 'src'
+        return 'cmb_convergence', f'{family}{comb[0]}'
+
+    if 'cluster' in stat_lower:
         raise NotImplementedError(
             f"Statistic '{statistic}' is not handled by get_tracers. "
-            "Use the probe-specific mapping in generate_utils/cmb_lensing.py "
-            "or generate_utils/cluster_counts.py."
+            "Use the probe-specific mapping in generate_utils/cluster_counts.py."
         )
 
     if len(comb) != 2:
@@ -101,6 +114,8 @@ def add_nz(cfg, nbins, src_root, S, dndz, quantity="generic"):
     dndz : dict
         Updated dictionary of N(z) objects.
     """
+
+    # defined this way to match the 2018 SRD analysis in LensSRD2018 and SourceSRD2018 classes
     z = np.linspace(0.004004004004004004,
                     4.004004004004004004, 1000)
 

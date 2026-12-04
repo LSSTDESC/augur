@@ -11,7 +11,7 @@ covariance (SSC). To enable TJPCov cluster covariance, the SACC file must have:
 
 1. **Redshift bin tracers**: bin_z_0, bin_z_1, ... with (z_min, z_max) edges
 2. **Richness/Lambda bin tracers**: bin_richness_0, ... with (log10(λ_min), log10(λ_max))
-3. **Survey metadata**: survey tracer with total area in steradians
+3. **Survey metadata**: survey tracer with total area in sq-deg
 4. **Data type**: sacc.standard_types.cluster_counts
 5. **Data points**: cluster counts in each (z_bin, richness_bin) combination
 
@@ -63,6 +63,8 @@ def add_cluster_counts(config, S, sources, cosmo):
     cc_cfg = config.get('cluster_counts', None)
     if cc_cfg is None:
         return [], []
+    # TODO: when counts are implemented (cluster_nc branch), call scale_cuts.cut_policy and
+    #  reject scale-cut keys, as the two-point probes do.
 
     warnings.warn(
         "Cluster count generation is not yet implemented in Augur. "
@@ -101,7 +103,7 @@ def setup_cluster_sacc_tracers_for_tjpcov(S, config):
     ClusterCountsSSC classes expect when calling load_from_sacc():
       - bin_z tracers with redshift bin edges
       - bin_richness tracers with log10(richness) bin edges
-      - survey tracer with total area in steradians
+      - survey tracer with total area in sq-deg
 
     When present, the covariance layer (:func:`augur.generate_utils.covariance.compute_covariance`)
     passes these tracers to TJPCov, which automatically computes shot noise and SSC

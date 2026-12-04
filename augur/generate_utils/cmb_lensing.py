@@ -7,19 +7,11 @@ SACC data vector and builds matching firecrown ``TwoPoint`` statistics.
 import numpy as np
 import warnings
 
-# firecrown 1.16 re-exports CMBConvergence from firecrown.likelihood, 1.15 keeps
-# it in the private _cmb submodule, and earlier versions expose it as
-# firecrown.likelihood.cmb.
-try:
-    from firecrown.likelihood import CMBConvergence
-except ImportError:
-    try:
-        from firecrown.likelihood._cmb import CMBConvergence
-    except ImportError:
-        from firecrown.likelihood.cmb import CMBConvergence
-from firecrown.likelihood.two_point import TwoPoint
+from firecrown.likelihood import CMBConvergence, TwoPoint
 
-from augur.utils.firecrown_interface import create_twopoint_filter
+from augur.generate_utils.sacc_interface import add_data_points
+from augur.generate_utils.scale_cuts import check_cut_keys, cut_pair, cut_policy, ell_cut
+from augur.generate_utils.tracers import get_tracers
 from augur.utils.config_io import parse_array
 
 
@@ -46,8 +38,7 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
         Tracer-name → firecrown source mapping (updated in-place if a
         CMB-lensing tracer is added).
     dndz : dict
-        Tracer-name → N(z) object mapping (unused for CMB lensing, but
-        kept for API consistency).
+        Tracer-name → N(z) object mapping, used for ``kmax`` cuts on CMB x galaxy pairs.
     cosmo : pyccl.Cosmology
         Fiducial cosmology.
 
@@ -62,13 +53,7 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
     if cmb_cfg is None:
         return [], []
 
-    ignore_sc = config['general'].get('ignore_scale_cuts', False)
-    ignore_sc_likelihood = config['general'].get('ignore_scale_cuts_likelihood', False)
-    if not ignore_sc and ignore_sc_likelihood:
-        raise ValueError(
-            "Cannot ignore scale cuts in likelihood while "
-            "applying them to the data vector."
-        )
+    policy = cut_policy(config)
 
     # Firecrown (>=1.16) builds a CMBLensing field only from a SACC MapTracer
     # (spin-0, unit beam) and reads the source redshift from metadata['z_lss'];
@@ -102,64 +87,27 @@ def add_cmb_lensing(config, S, sources, dndz, cosmo):
                 f"Supported keys are: {sorted(supported)}"
             )
 
+        check_cut_keys(stat_keys[key], key)
         tracer_combs = stat_keys[key].get('tracer_combs', [])
         ell_edges = parse_array(stat_keys[key]['ell_edges'])
         ells = np.sqrt(ell_edges[:-1] * ell_edges[1:])
-        lmax_cfg = stat_keys[key].get('lmax', None)
 
         for comb in tracer_combs:
-            if key == 'cmb_convergence_cl':
-                if len(comb) != 0:
-                    raise ValueError(
-                        "For cmb_convergence_cl use empty tracer combinations: "
-                        "tracer_combs: [[]]"
-                    )
-                tr1, tr2 = 'cmb_convergence', 'cmb_convergence'
-            elif key == 'cmbGalaxy_convergenceDensity_cl':
-                if len(comb) != 1:
-                    raise ValueError(
-                        "For cmbGalaxy_convergenceDensity_cl use single-bin combos, "
-                        "e.g. [[0], [1], ...]"
-                    )
-                tr1, tr2 = 'cmb_convergence', f'lens{comb[0]}'
-            elif key == 'cmbGalaxy_convergenceShear_cl_e':
-                if len(comb) != 1:
-                    raise ValueError(
-                        "For cmbGalaxy_convergenceShear_cl_e use single-bin combos, "
-                        "e.g. [[0], [1], ...]"
-                    )
-                tr1, tr2 = 'cmb_convergence', f'src{comb[0]}'
-            else:
-                raise RuntimeError("Unreachable CMB statistic branch")
-
+            tr1, tr2 = get_tracers(key, comb)
             if tr2 not in sources:
                 raise ValueError(
                     f"Tracer '{tr2}' needed for '{key}' is missing. "
                     "Ensure the matching sources/lenses section is defined."
                 )
 
-            ells_here = ells
-            if lmax_cfg is not None and lmax_cfg != 'None':
-                lmax = float(lmax_cfg)
-                ells_here = ells[ells <= lmax]
-                if len(ells_here) == 0:
-                    raise ValueError(
-                        f"lmax={lmax} removes all ell bins for {key} ({tr1}, {tr2})."
-                    )
+            lmax = ell_cut(stat_keys[key], key, comb, (tr1, tr2), lambda t: dndz[t].zav, cosmo)
+            keep, tp_filter = cut_pair(key, (tr1, tr2), ells, None, lmax, policy)
+            if keep is None:
+                continue
+            if tp_filter is not None:
+                tp_filters.append(tp_filter)
 
-            if not ignore_sc_likelihood:
-                tp_filters.append(
-                    create_twopoint_filter(
-                        key, tr1, tr2,
-                        cut_low=float(ells_here[0]),
-                        cut_high=float(ells_here[-1]),
-                    )
-                )
-
-            if ignore_sc:
-                ells_here = ells
-
-            S.add_ell_cl(key, tr1, tr2, ells_here, np.zeros(len(ells_here)))
+            add_data_points(S, key, tr1, tr2, ells[keep], np.zeros(keep.sum()))
             stats.append(
                 TwoPoint(
                     source0=sources[tr1],

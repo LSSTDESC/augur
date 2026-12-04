@@ -2,6 +2,7 @@ name: forecasting
 channels:
   - conda-forge
 dependencies:
+  - python >= 3.12
   - numpy >= 2.0
   - lsstdesc-crow
   - firecrown >= 1.16.0
@@ -15,9 +16,9 @@ dependencies:
   - tjpcov >= 0.5.1
   - derivkit >= 1.1.0
   - pyccl >= 3.3.1
-  - derivkit
   - threadpoolctl
   - sphinx
   - myst-parser
   - pyyaml
+  - packaging
   - sacc >= 2.4

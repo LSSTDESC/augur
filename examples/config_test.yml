@@ -1,6 +1,6 @@
 # Test config for Augur (uses both legacy-path keys in sources/lenses
 # and the factory path via Firecrown_Factory + systematics).
-# See README.md for all available options.
+# See config_guide.md for all available options.
 
 general:
     ignore_scale_cuts: False
@@ -68,7 +68,7 @@ systematics:
     lens3_sigma_z: 1.0
     lens4_sigma_z: 1.0
 
-# See README section "Firecrown_Factory" for all available systematic factories.
+# See config_guide.md section "Firecrown_Factory" for all available systematic factories.
 Firecrown_Factory:
     TwoPointFactory:
         correlation_space: harmonic
@@ -96,7 +96,7 @@ ccl_accuracy:
         INTEGRATION_EPSREL: 1e-6
         INTEGRATION_LIMBER_EPSREL: 1e-2
 
-# See README section "sources" for alternative Nz_type options.
+# See config_guide.md section "sources" for alternative Nz_type options.
 sources:
     nbins: 5
     ndens: 10
@@ -145,12 +145,12 @@ statistics:
 
 fiducial_sacc_path: "{{ env['AUGUR_DIR'] }}/examples/test_sacc.sacc"
 
-# See README section "cov_options" for gaus_internal and tjpcov alternatives.
+# See config_guide.md section "cov_options" for gaus_internal and tjpcov alternatives.
 cov_options:
     cov_type: 'SRD'
     SRD_cov_path: "{{ env['AUGUR_DIR'] }}/data/Y1_3x2_SRD_cov.npy"
 
-# See README section "fisher" for parameter transforms, derivkit args,
+# See config_guide.md section "fisher" for parameter transforms, derivkit args,
 # and the alternative `parameters` mode with explicit bounds.
 fisher:
     var_pars: ['Omega_c', 'sigma8', 'n_s', 'w0', 'wa', 'Omega_b', 'h',
