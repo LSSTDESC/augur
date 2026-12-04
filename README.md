@@ -199,6 +199,7 @@ pytest augur/tests
 - **`AUGUR_DIR`:** the tests need it set, as in the installation steps above.
 - **Output files:** they write `test_sacc.sacc`, `fisher.dat` and `pars.dat` (plus their companion files) into the working directory, overwriting any you keep there.
 - **Run time:** `augur/tests/test_analyze.py` takes about 10 minutes; the rest take about a minute.
+- **Golden regression tests:** `augur/tests/test_golden.py` runs the small configs in `augur/tests/golden/` through `generate` and `Analyze`. It compares the data vector, covariance, Fisher matrix (with and without priors) and Fisher bias with stored values, so it fails when a change alters the results. If the change is meant to, regenerate the values with `python augur/tests/golden/make_golden.py` and say why in the commit message.
 - **Deprecated firecrown imports:** `pyproject.toml` turns their deprecation warnings into errors, so a deprecated import path fails the suite.
 - **Memory:** TJPCov covariances at the SRD multipole range need about 5 GB per `cov_options.nproc` worker.
 

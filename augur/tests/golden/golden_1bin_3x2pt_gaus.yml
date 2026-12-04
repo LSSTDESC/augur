@@ -1,0 +1,99 @@
+# Golden regression fixture 1 -- minimal 1-bin 3x2pt, Gaussian fsky covariance.
+#
+# Derived from examples/1bin_3x2pt_gaus.yml.  Deterministic (5pt_stencil
+# derivatives) so the stored golden data vector / covariance / Fisher matrix are
+# reproducible.  Also checks priors on var_pars and the Fisher bias from a shifted
+# parameter that is varied.  fiducial_sacc_path is overridden by the test harness
+# and nothing is written to the fisher outputs, so the paths here are placeholders.
+
+general:
+    ignore_scale_cuts: True
+
+cosmo:
+    Omega_c: 0.2664315
+    Omega_b: 0.0491685
+    h: 0.6727
+    n_s: 0.9645
+    sigma8: 0.831
+    extra_parameters:
+        camb:
+            dark_energy_model: ppf
+            halofit_version: takahashi
+
+Firecrown_Factory:
+    TwoPointFactory:
+        correlation_space: harmonic
+        number_counts_factories:
+            - type_source: default
+              global_systematics: []
+              include_rsd: false
+              per_bin_systematics:
+                - {type: LinearBiasSystematicFactory}
+        weak_lensing_factories:
+            - type_source: default
+              global_systematics: []
+              per_bin_systematics:
+                - {type: MultiplicativeShearBiasFactory}
+        cmb_factories: []
+        int_options: null
+
+systematics:
+    src0_mult_bias: 0.0
+    lens0_bias: 1.5
+    lens0_alphaz: 0.0
+    lens0_alphag: 0.0
+    lens0_z_piv: 0.0
+
+sources:
+    nbins: 1
+    ndens: 10
+    ellipticity_error: 0.26
+    Nz_type: SourceSRD2018
+    Nz_kwargs:
+        Nz_alpha: 0.78
+        Nz_z0: 0.13
+        Nz_sigmaz: 0.05
+
+lenses:
+    nbins: 1
+    ndens: 18
+    Nz_type: LensSRD2018
+    Nz_kwargs:
+        Nz_width: 0.3
+        Nz_center: [0.4]
+        Nz_sigmaz: 0.03
+        Nz_alpha: 0.94
+        Nz_z0: 0.26
+
+statistics:
+    galaxy_density_cl:
+        tracer_combs: [[0, 0]]
+        ell_edges: np.geomspace(20, 2000, 11, endpoint=True)
+        kmax: 0.3
+    galaxy_shear_cl_ee:
+        tracer_combs: [[0, 0]]
+        ell_edges: np.geomspace(20, 2000, 11, endpoint=True)
+        kmax: null
+    galaxy_shearDensity_cl_e:
+        tracer_combs: [[0, 0]]
+        ell_edges: np.geomspace(20, 2000, 11, endpoint=True)
+        kmax: 0.3
+
+fiducial_sacc_path: /tmp/golden_1bin_gaus.sacc
+
+cov_options:
+    cov_type: gaus_internal
+    fsky: 0.3
+
+fisher:
+    var_pars: ['Omega_c', 'sigma8', 'lens0_bias', 'src0_mult_bias']
+    step: 1e-2
+    derivative_method: '5pt_stencil'
+    gaussian_priors:
+        lens0_bias: 0.1
+        src0_mult_bias: 0.005
+    fisher_bias:
+        bias_params:
+            src0_mult_bias: 0.01
+    output: /tmp/golden_1bin_gaus_fisher.dat
+    fid_output: /tmp/golden_1bin_gaus_fiducials.dat
