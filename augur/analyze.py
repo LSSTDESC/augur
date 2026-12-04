@@ -134,7 +134,7 @@ def _neutrino_mass_floor(mass_split):
     return None
 
 
-def _derivative_probe_drop(method, step, derivative_args, x0, par=None):
+def _derivative_probe_drop(method, step, derivative_args, x0):
     """
     Return how far below x0 the configured derivative method samples.
 
@@ -142,14 +142,13 @@ def _derivative_probe_drop(method, step, derivative_args, x0, par=None):
     -----------
     method : str
         Derivative method: `5pt_stencil`, `numdifftools` or `derivkit`.
-    step : float
-        Configured step size, in the units the method uses.
+    step : float or None
+        Configured step size, in the units the method uses; None for derivkit without
+        per-parameter steps.
     derivative_args : dict
         Extra keyword arguments for the method.
     x0 : float
         Pivot value of the parameter.
-    par : str, optional
-        Name of the parameter, used when `base_abs` is given per parameter.
 
     Returns:
     --------
@@ -157,21 +156,43 @@ def _derivative_probe_drop(method, step, derivative_args, x0, par=None):
         Distance below x0 of the lowest sample.
     """
     if 'derivkit' in method:
-        # derivkit never reads `step`. Its adaptive grid is Chebyshev nodes on
+        if step is not None:
+            # Per-parameter steps (see `_derivkit_step_key`): the adaptive grid spans
+            # x0 +- step, the finite stencil x0 +- (num_points - 1) / 2 * step.
+            if derivative_args.get('method', 'adaptive') == 'finite':
+                return step * (int(derivative_args.get('num_points', 5)) - 1) / 2
+            return step
+        # Otherwise derivkit never reads `step`. Its adaptive grid is Chebyshev nodes on
         # [x0 - h, x0 + h] with h from its own spacing rule, so reuse that rule
         # rather than restating it here. augur's defaults are '1%' and 1e-3.
         from derivkit.derivatives.adaptive.spacing import resolve_spacing
-        base_abs = derivative_args.get('base_abs', 1.e-3)
-        if isinstance(base_abs, dict):
-            # Per-parameter floors: use the one this parameter's column is built with.
-            base_abs = base_abs.get(par, base_abs.get('default', 1.e-3))
-        return resolve_spacing(derivative_args.get('spacing', '1%'), x0, float(base_abs))
+        return resolve_spacing(derivative_args.get('spacing', '1%'), x0,
+                               float(derivative_args.get('base_abs', 1.e-3)))
     # five_pt_stencil evaluates at x0 - 2h. numdifftools' reach depends on the
     # `method` and `order` in `derivative_args` (a `step` there is a TypeError, since
     # it is already passed): the default central difference only reaches x0 - h,
     # `backward` reaches x0 - 2h, and central `order=6` x0 - 4h. The same 2h margin
     # is therefore conservative for the default and too small for order >= 6.
     return 2.0 * step
+
+
+def _derivkit_step_key(derivkit_args):
+    """
+    Name of derivkit's absolute step argument, which per-parameter steps set.
+
+    Only the 'adaptive' (`spacing`) and 'finite' (`stepsize`) methods take one. A step
+    or `base_abs`/`domain` already in `derivkit_args` would conflict with the steps.
+    """
+    method = derivkit_args.get('method', 'adaptive')
+    key = {'adaptive': 'spacing', 'finite': 'stepsize'}.get(method)
+    if key is None:
+        raise ValueError("Per-parameter steps with derivkit need its method 'adaptive' or "
+                         f"'finite'; got '{method}'.")
+    clash = sorted({'spacing', 'stepsize', 'base_abs', 'domain'} & set(derivkit_args))
+    if clash:
+        raise ValueError(f'derivative_args sets {clash}, which per-parameter steps replace; '
+                         'remove them or give a single step.')
+    return key
 
 
 class Analyze(object):
@@ -317,15 +338,16 @@ class Analyze(object):
 
         `step` (the config's if None) is a number for every parameter, or a mapping from
         parameter name to step whose optional `default` (else 0.01) covers the rest. Under
-        `norm_step` the steps are fractions of the bounds width. None for derivkit, which
-        samples as `derivative_args` says and does not support per-parameter steps yet.
+        `norm_step` the steps are fractions of the bounds width. derivkit takes only a
+        mapping (see `_derivkit_step_key`); with a single number it returns None, and
+        derivkit samples as `derivative_args` says.
         """
         step = self.step_size if step is None else step
-        if 'derivkit' in (method or self.derivative_method):
-            if isinstance(step, dict):
-                raise ValueError('Per-parameter steps are not supported for derivkit at this '
-                                 'time. Set its sampling in derivative_args instead.')
-            return None
+        derivkit = 'derivkit' in (method or self.derivative_method)
+        if derivkit:
+            if not isinstance(step, dict):
+                return None
+            _derivkit_step_key(self.derivative_args)  # check the config now
         if not isinstance(step, dict):
             step = {'default': step}
         unknown = sorted(set(step) - set(self.var_pars) - {'default'})
@@ -336,7 +358,7 @@ class Analyze(object):
         if not all(np.isfinite(h) and h > 0 for h in steps):
             raise ValueError(f'step must be positive and finite; got {step}.')
         # 0.01 suits O(1) parameters but steps A_s ~ 2e-9 through zero.
-        width = self.norm if self.norm_step else np.ones(len(steps))
+        width = self.norm if self.norm_step and not derivkit else np.ones(len(steps))
         crossing = [par for j, par in enumerate(self.var_pars)
                     if 'default' not in step and par not in step
                     and 0 < abs(self.x[j]) <= 2 * steps[j] * width[j]]
@@ -495,7 +517,7 @@ class Analyze(object):
         steps = self._steps()
         step = None if steps is None else steps[ind_nu]
         drop = _derivative_probe_drop(self.derivative_method, step,
-                                      self.derivative_args, sum_fid, par='m_nu')
+                                      self.derivative_args, sum_fid)
         if self.norm_step and (self.norm is not None) and 'derivkit' not in \
                 self.derivative_method:
             # The step is applied in normalised coordinates, so scale it back.
@@ -835,24 +857,42 @@ class Analyze(object):
                               'ridge': 1.e-8
                               }
                     method_here = 'adaptive'
+                    if steps is not None:  # the per-parameter steps replace the spacing
+                        del kwargs['spacing'], kwargs['base_abs']
 
-                if isinstance(kwargs.get('base_abs'), dict):
-                    # A per-parameter floor: CalculusKit hands one set of keyword
-                    # arguments to every column, so it cannot take this. norm_step is
-                    # already off for derivkit, so there is nothing left to undo below.
-                    self.derivatives = self._derivkit_per_parameter(x_here, kwargs)
-                    return self.derivatives
-
+                if steps is not None:
+                    key = _derivkit_step_key(kwargs)
                 method_here = kwargs.pop('method', 'adaptive')
                 n_workers = kwargs.pop('n_workers', 1)
-                calc_kit = CalculusKit(function=lambda y: self.f(y, self.var_pars,
-                                       self.pars_fid,
-                                       self.req_params,
-                                       donorm=self.norm_step),
-                                       x0=x_here)
-                self.derivatives = calc_kit.jacobian(method=method_here,
-                                                     n_workers=n_workers,
-                                                     **kwargs).T
+                if steps is None:
+                    calc_kit = CalculusKit(function=lambda y: self.f(y, self.var_pars,
+                                           self.pars_fid,
+                                           self.req_params,
+                                           donorm=self.norm_step),
+                                           x0=x_here)
+                    self.derivatives = calc_kit.jacobian(method=method_here,
+                                                         n_workers=n_workers,
+                                                         **kwargs).T
+                else:
+                    # derivkit gives every parameter the same spacing, so it cannot take a
+                    # step per parameter directly. Instead it differentiates the rescaled
+                    # function g(u) = f(x_here + h * u) at u = 0, with a spacing of 1:
+                    # the lambda turns a point u in rescaled units into the physical point
+                    # x_here + h * u (parameter j moves by h_j * u_j) and evaluates the
+                    # theory there. A spacing of 1 in u_j is therefore a spacing of h_j in
+                    # parameter j, whatever its fiducial value, zero included. By the
+                    # chain rule dg/du_j = h_j * df/dx_j, so dividing row j by h_j gives
+                    # the derivative with respect to parameter j. norm_step is already
+                    # off for derivkit, so f takes physical values.
+                    h = np.asarray(steps, dtype=np.float64)
+                    calc_kit = CalculusKit(function=lambda u: self.f(x_here + h * np.asarray(u),
+                                                                     self.var_pars,
+                                                                     self.pars_fid,
+                                                                     self.req_params),
+                                           x0=np.zeros(len(h)))
+                    self.derivatives = calc_kit.jacobian(method=method_here,
+                                                         n_workers=n_workers,
+                                                         **{key: 1.0}, **kwargs).T / h[:, None]
             else:
                 raise ValueError(f'Selected method: `{method}` is not available. \
                                  Please select 5pt_stencil, numdifftools, or derivkit.')
@@ -861,55 +901,6 @@ class Analyze(object):
             return self.derivatives
         else:
             return self.derivatives
-
-    def _derivkit_per_parameter(self, x_here, kwargs):
-        """
-        Jacobian from derivkit one parameter at a time, each with its own `base_abs`.
-
-        derivkit's adaptive half-width is `max(frac * |x0|, base_abs)`, and
-        `CalculusKit.jacobian` passes the same `base_abs` to every parameter. No single
-        value suits parameters whose scales differ by orders of magnitude: a floor small
-        enough for `A_s ~ 2e-9` also becomes the half-width of every parameter whose
-        fiducial is zero -- `wa`, photo-z shifts, multiplicative biases -- which puts the
-        step deep inside the numerical noise of the C_ell. Passing `base_abs` as a mapping
-        (see `_resolve_base_abs`) builds each column with its own floor instead.
-
-        Parameters:
-        -----------
-        x_here : np.ndarray
-            Pivot point, in the order of `var_pars`.
-        kwargs : dict
-            derivkit keyword arguments, with `base_abs` a mapping. Not modified.
-
-        Returns:
-        --------
-        derivatives : np.ndarray
-            Array of shape (len(var_pars), len(data vector)), as the CalculusKit path returns.
-        """
-        from derivkit.derivative_kit import DerivativeKit
-
-        dk_kwargs = dict(kwargs)
-        method_here = dk_kwargs.pop('method', 'adaptive')
-        n_workers = dk_kwargs.pop('n_workers', 1)
-        base_abs = _resolve_base_abs(dk_kwargs.pop('base_abs'), self.var_pars)
-        x0 = np.asarray(x_here, dtype=np.float64)
-
-        columns = []
-        for j, par in enumerate(self.var_pars):
-            def f_j(t, j=j):
-                y = x0.copy()
-                y[j] = t
-                return self.f(y, self.var_pars, self.pars_fid, self.req_params,
-                              donorm=self.norm_step)
-
-            kit = DerivativeKit(f_j, float(x0[j]))
-            column = kit.differentiate(method=method_here, order=1, n_workers=n_workers,
-                                       base_abs=base_abs[j], **dk_kwargs)
-            column = np.atleast_1d(np.asarray(column, dtype=np.float64)).reshape(-1)
-            if not np.all(np.isfinite(column)):
-                raise FloatingPointError(f'Non-finite derivkit derivative with respect to {par}.')
-            columns.append(column)
-        return np.array(columns)
 
     def add_gaussian_priors(self, save_txt=True):
         """
@@ -1221,41 +1212,3 @@ class Analyze(object):
         f_out = compute_new_theory_vector(self.lk, self.tools, _sys_pars, _pars)
 
         return f_out
-
-
-def _resolve_base_abs(base_abs, var_pars):
-    """
-    Expand a per-parameter derivkit `base_abs` into one value per varied parameter.
-
-    Written in the config as, for example::
-
-        derivative_args:
-            spacing: '1%'
-            base_abs: {A_s: 1.e-12, default: 1.e-3}
-
-    Parameters:
-    -----------
-    base_abs : dict
-        Absolute floor on the derivkit half-width, keyed by parameter name, plus a
-        required `default` for every parameter not named.
-    var_pars : list of str
-        Varied parameters, in Fisher-matrix order.
-
-    Returns:
-    --------
-    values : list of float
-        One floor per entry of `var_pars`.
-    """
-    if 'default' not in base_abs:
-        raise ValueError("A per-parameter derivkit base_abs needs a 'default' entry, used "
-                         "for every varied parameter it does not name.")
-    # A misspelt name would otherwise quietly get the default.
-    unknown = sorted(set(base_abs) - set(var_pars) - {'default'})
-    if unknown:
-        raise ValueError(f'derivkit base_abs names {unknown}, which are not in var_pars '
-                         f'{list(var_pars)}.')
-    values = [float(base_abs.get(par, base_abs['default'])) for par in var_pars]
-    bad = {par: v for par, v in zip(var_pars, values) if not (np.isfinite(v) and v > 0)}
-    if bad or not (np.isfinite(float(base_abs['default'])) and float(base_abs['default']) > 0):
-        raise ValueError(f'derivkit base_abs must be positive and finite; got {base_abs}.')
-    return values

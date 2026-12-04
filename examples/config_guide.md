@@ -689,9 +689,15 @@ fisher:
 ```
 
 Parameters a mapping leaves out get `0.01`, and Augur warns if that would step a
-parameter through zero (for example `A_s`). Per-parameter steps are not supported for
-`'derivkit'` at this time: a mapping raises an error, and a single `step` is ignored,
-since derivkit samples as `derivative_args` says.
+parameter through zero (for example `A_s`).
+
+With `'derivkit'`, a single `step` is ignored, since derivkit samples as
+`derivative_args` says. A mapping gives each parameter its own absolute step, for the
+`'adaptive'` (the half-width of the sampling grid) and `'finite'` (the stencil step)
+engines only. It works for any fiducial value, zero included, so leave `spacing`,
+`stepsize`, `base_abs` and `domain` out of `derivative_args`. derivkit takes one spacing
+for every parameter, so Augur differentiates in rescaled units, `x = fiducial + step * u`,
+at a spacing of 1, and converts back.
 
 ##### Using `derivkit`
 
@@ -717,7 +723,7 @@ For `method: 'adaptive'` (the default engine), the most commonly-used remaining 
 |-----|------|-------------|
 | `n_points` | `int` | Number of points in the local sampling grid used to fit the polynomial. |
 | `spacing` | `float` or `str` | Half-width of the sample grid around each parameter's fiducial value: an absolute float, a percentage string (e.g. `'1%'`), or `'auto'` (derivkit picks a scale from `x0`). |
-| `base_abs` | `float` or `dict` | Absolute floor for `spacing` when a fiducial value is close to zero. A float applies to every parameter. A mapping gives each parameter its own floor and needs a `default` entry, e.g. `{A_s: 1.e-12, default: 1.e-3}` -- a floor small enough for `A_s` would otherwise also be the half-width of every parameter whose fiducial is zero (`wa`, photo-z shifts, multiplicative biases). With a mapping the Jacobian is built one parameter at a time. |
+| `base_abs` | `float` | Absolute floor for `spacing` when a fiducial value is close to zero. It applies to every parameter, so a floor small enough for `A_s` would also be the half-width of every parameter whose fiducial is zero (`wa`, photo-z shifts, multiplicative biases); give such runs a per-parameter `step` instead. |
 | `ridge` | `float` | Ridge regularization added to the polynomial fit to stabilize it when the fit is ill-conditioned; `0.0` disables it. |
 | `domain` | `tuple` | Optional `(lo, hi)` bounds so the sample grid stays inside a valid parameter range. |
 | `return_error` | `bool` | If `True`, also returns an RMS-residual error estimate alongside each derivative. |

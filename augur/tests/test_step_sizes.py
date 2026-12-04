@@ -4,7 +4,7 @@ import warnings
 import numpy as np
 import pytest
 
-from augur.analyze import Analyze
+from augur.analyze import Analyze, _derivative_probe_drop
 from augur.utils.diff_utils import five_pt_stencil
 from augur.tests.test_analyze_helpers import DummyTools
 
@@ -15,7 +15,7 @@ X0 = np.array([0.27, AMP, 0.0, 0.0])
 WIDTH = np.array([v[-1] - v[0] for v in BOUNDS.values()])
 # Derivative method and args, and how far out each samples in steps.
 METHODS = {'5pt_stencil': ('5pt_stencil', {}, 2.0), 'numdifftools': ('numdifftools', {}, 1.0),
-           'adaptive': ('derivkit', {}, None)}
+           'adaptive': ('derivkit', {}, 1.0), 'finite': ('derivkit', {'method': 'finite'}, 2.0)}
 
 
 def toy(p):
@@ -77,6 +77,7 @@ def rel_error(a):
     ('5pt_stencil', {'A_s': '2e-11', 'wa': 0.05}, [0.01, 2e-11, 0.05, 0.01]),
     ('numdifftools', {'default': 1e-3, 'A_s': 2e-11}, [1e-3, 2e-11, 1e-3, 1e-3]),
     ('adaptive', 1e-3, None),                     # derivkit samples as derivative_args says
+    ('finite', {'A_s': 2e-11}, [0.01, 2e-11, 0.01, 0.01]),
 ])
 def test_step_forms(method, step, expected):
     a = build(method, **({} if step is None else {'step': step}))
@@ -100,14 +101,40 @@ def test_each_parameter_moves_by_its_own_step(method):
     np.testing.assert_allclose(reach(a), METHODS[method][2] * np.array(a._steps()), rtol=0.01)
 
 
-def test_derivkit_per_parameter_steps_are_not_supported():
-    with pytest.raises(ValueError, match='not supported for derivkit'):
-        build('adaptive', step={'A_s': 2e-11})
-    with pytest.raises(ValueError, match='not supported for derivkit'):
-        build().get_derivatives(method='derivkit', step={'A_s': 2e-11})
+@pytest.mark.parametrize('method', ['adaptive', 'finite'])
+def test_derivkit_per_parameter_steps(method):
+    """derivkit takes one spacing for every parameter, so augur rescales each parameter by
+    its step. That must equal differentiating each parameter alone with its own step,
+    for A_s ~ 2e-9 and for wa and dz, whose fiducials are zero."""
+    from derivkit.derivative_kit import DerivativeKit
+    a = build(method, step={'default': 1e-3, 'A_s': 2e-11, 'wa': 0.05})
+    derivs = a.get_derivatives()
+    args = {'n_points': 27, 'ridge': 1e-8} if method == 'adaptive' else {}
+    key = 'spacing' if method == 'adaptive' else 'stepsize'
+    alone = []
+    for j, h in enumerate(a._steps()):
+        def f_j(t, j=j):
+            p = X0.copy()
+            p[j] = t
+            return toy(p)
+        alone.append(DerivativeKit(f_j, X0[j]).differentiate(method=method, order=1,
+                                                             **{key: h}, **args))
+    alone = np.array(alone)
+    assert np.max(np.abs(derivs - alone).max(axis=1) / np.abs(alone).max(axis=1)) < 1e-10
+    assert rel_error(a) < 1e-6
+
+
+def test_derivkit_per_parameter_step_conflicts():
+    with pytest.raises(ValueError, match='spacing'):
+        build('adaptive', step={'A_s': 2e-11}, derivative_args={'spacing': '1%'})
+    with pytest.raises(ValueError, match="'adaptive' or 'finite'"):
+        build('adaptive', step={'A_s': 2e-11}, derivative_args={'method': 'local_polynomial'})
     # A single step is ignored, as before.
     np.testing.assert_array_equal(build('adaptive', step=1e-3).get_derivatives(),
                                   build('adaptive').get_derivatives())
+    # How far below the fiducial derivkit samples, for the neutrino mass check.
+    assert _derivative_probe_drop('derivkit', 0.02, {}, 0.1) == 0.02
+    assert _derivative_probe_drop('derivkit', 0.02, {'method': 'finite'}, 0.1) == 0.04
 
 
 @pytest.mark.parametrize('method', ['5pt_stencil', 'numdifftools'])
