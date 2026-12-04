@@ -11,6 +11,9 @@ Augur reads a single YAML file that defines everything needed to:
 2. **Analyze** the data vector via Fisher matrix forecasting.
 3. **Postprocess** results into triangle plots and LaTeX tables.
 
+Augur needs firecrown 1.16.0 or newer, and therefore Python 3.12 or newer. Importing
+Augur with an older firecrown raises an `ImportError`.
+
 ### Jinja2 Templating
 
 The config file supports **Jinja2 template expressions**. This lets you reference
@@ -49,6 +52,34 @@ ao.get_fisher_bias(method='numdifftools')
 postprocess('config.yml')
 ```
 
+### Reusing an existing SACC (`use_sacc`)
+
+`generate` can build the likelihood from a SACC file you already have, instead of
+generating one. Its data vector and covariance are used as stored:
+
+```python
+import sacc
+from augur.generate import generate
+
+S = sacc.Sacc.load_fits('my_data.sacc')
+lk, S, tools, req_params = generate('config.yml', use_sacc=S, sacc_path='my_data.sacc',
+                                    return_all_outputs=True)
+```
+
+Pass `likelihood=lk, tools=tools, req_params=req_params` to `Analyze` to run a Fisher
+forecast on it.
+
+- **With `Firecrown_Factory`**, the config decides what enters the likelihood. Listed
+  pairs get the config's scale cuts. Every pair in the SACC that no statistics section
+  lists is excluded, including whole data types the config leaves out.
+- **Tracer order:** the SACC must store each pair in the order Augur names it, which is
+  the SACC convention (source before lens for galaxy-galaxy lensing). A pair stored the
+  other way round is kept without its cuts, with a warning.
+- **Without `Firecrown_Factory`**, the SACC is read as stored. Augur raises an error if it
+  holds bins beyond the config's cuts; pass a SACC already cut to the config instead.
+- **Not supported yet:** real-space statistics. The config also needs a `statistics`
+  section.
+
 ---
 
 ## Configuration Sections
@@ -59,9 +90,9 @@ Top-level flags controlling analysis behavior.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `ignore_scale_cuts` | `bool` | `False` | If `True`, ignores all `kmax`/`lmax` values when building the data vector—all multipoles are included. |
-| `ignore_scale_cuts_likelihood` | `bool` | `False` | If `True`, ignores scale cuts when constructing the Firecrown likelihood. Cannot be `True` if `ignore_scale_cuts` is `False`. |
-| `bandpower_windows` | `str` or `None` | `None` | Controls bandpower window treatment. Options: `'tophat'` (adds top-hat bandpower windows to SACC), `'NaMaster'` (not yet implemented), or `None` (no windows). |
+| `ignore_scale_cuts` | `bool` | `False` | If `True`, the data vector keeps every bin: no scale cut is applied to it. |
+| `ignore_scale_cuts_likelihood` | `bool` | `False` | If `True`, the likelihood keeps every bin too. Cannot be `True` while `ignore_scale_cuts` is `False`. See [Scale cuts](#scale-cuts). |
+| `bandpower_windows` | `str` or `None` | `None` | `'tophat'` adds top-hat bandpower windows to the SACC; `None` adds none. `'namaster'` is not implemented on this branch. Top-hat bands currently leave out both edge multipoles, and the last band is cut short at its centre. |
 
 ```yaml
 general:
@@ -178,7 +209,8 @@ systematics:
 
 Configures the Firecrown likelihood using the factory pattern. When present,
 Augur builds the likelihood from factory objects instead of manually assembling
-two-point statistics.
+two-point statistics. Scale cuts that apply only to the likelihood need the factory;
+see [Scale cuts](#scale-cuts).
 
 ```yaml
 Firecrown_Factory:
@@ -206,10 +238,10 @@ Firecrown_Factory:
 
 | Key | Description |
 |-----|-------------|
-| `correlation_space` | `'harmonic'` (Fourier / $C_\ell$ space). |
+| `correlation_space` | `'harmonic'` ($C_\ell$), or `'real'` for [`statistics_real_space`](#statistics_real_space). |
 | `number_counts_factories` | List of factory configs for galaxy number counts probes. |
 | `weak_lensing_factories` | List of factory configs for weak lensing probes. |
-| `cmb_factories` | List of CMB lensing factories (currently `[]`). |
+| `cmb_factories` | List of CMB lensing factories, needed for [`cmb_lensing`](#cmb_lensing); `[]` otherwise. |
 | `int_options` | Integration options (`null` for defaults). |
 
 #### Per-factory keys
@@ -304,16 +336,8 @@ Configures **weak lensing source (shear) tracers**.
 | `Nz_type` | `str` or `list[str]` | Yes | Redshift distribution class. See below. |
 | `Nz_kwargs` | `dict` | Yes | Keyword arguments for the `Nz_type` constructor. |
 
-#### Additional legacy-path keys (optional)
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `mult_bias` | `float` or `list` | Multiplicative shear bias. Scalar or per-bin list. |
-| `delta_z` | `float` or `list` | Photo-z shift. Scalar or per-bin list. |
-| `ia_class` | `str` | IA systematic class, e.g. `'wl.LinearAlignmentSystematic'`. |
-| `ia_bias` | `float` | IA amplitude. |
-| `alphaz` | `float` | IA redshift slope. |
-| `z_piv` | `float` | IA pivot redshift. |
+Shear bias, photo-z shifts and intrinsic alignments are set in
+[`systematics`](#systematics).
 
 #### Available `Nz_type` options
 
@@ -322,8 +346,8 @@ Configures **weak lensing source (shear) tracers**.
 | `ZDistFromFile` | Load $n(z)$ from a text or numpy file. | `input_file`, `format` (`'ascii'` or `'npy'`) |
 | `SourceSRD2018` | Analytic SRD 2018 source $n(z)$. | `Nz_alpha`, `Nz_z0`, `Nz_sigmaz` |
 | `LensSRD2018` | Analytic SRD 2018 lens $n(z)$. | `Nz_width`, `Nz_center`, `Nz_sigmaz`, `Nz_alpha`, `Nz_z0` |
-| `TopHat` | Top-hat (uniform) redshift distribution. | `Nz_center`, `Nz_width` |
-| `Gaussian` | Gaussian redshift distribution. | `Nz_mu`, `Nz_sigma` |
+
+`ZDist` is a base class reserved for user-defined $n(z)$ functions and is rejected.
 
 ```yaml
 sources:
@@ -346,11 +370,8 @@ Configures **galaxy number counts (lens) tracers**. Structure mirrors `sources`.
 |-----|------|----------|-------------|
 | `nbins` | `int` | Yes | Number of lens tomographic bins. Tracers named `lens0` … `lens{nbins-1}`. |
 | `ndens` | `float` or `list` | Yes | Number density in arcmin⁻². |
-| `delta_z` | `float` | No | Global photo-z shift for lenses (default `0`). |
 | `Nz_type` | `str` or `list[str]` | Yes | Same options as `sources.Nz_type`. |
 | `Nz_kwargs` | `dict` | Yes | Same pattern as `sources.Nz_kwargs`. |
-| `bias_type` | `str` | No | Galaxy bias model: `'inverse_growth'` or `'custom'`. Legacy path only. |
-| `bias_kwargs` | `dict` | No | For `'custom'`: `b: [list]`. For `'inverse_growth'`: `b0: float`. |
 
 ```yaml
 lenses:
@@ -360,17 +381,18 @@ lenses:
     Nz_kwargs:
         input_file: "{{ env['AUGUR_DIR'] }}/data/srd_lens_bins_y1.txt"
         format: 'ascii'
-    bias_type: 'custom'
-    bias_kwargs:
-        b: [1.562362, 1.732963, 1.913252, 2.100644, 2.293210]
 ```
+
+Galaxy bias and lens photo-z parameters are set per bin in
+[`systematics`](#systematics) (`lens{i}_bias`, `lens{i}_delta_z`, `lens{i}_sigma_z`).
 
 ---
 
 ### `statistics`
 
-Defines which two-point statistics to include in the data vector. Each key is a
-SACC-style statistic type.
+Defines which harmonic-space two-point statistics to include in the data vector. Each
+key is a SACC-style statistic type. Cannot be combined with
+[`statistics_real_space`](#statistics_real_space).
 
 | Statistic key | Physical observable | Tracer pair convention |
 |---------------|--------------------|-----------------------|
@@ -384,8 +406,11 @@ SACC-style statistic type.
 |-----|------|----------|-------------|
 | `tracer_combs` | `list[list[int]]` | Yes | List of bin-index pairs for this statistic. |
 | `ell_edges` | `str` (evaluable) | Yes | Python expression for $\ell$-bin edges (e.g. `np.geomspace(20, 15000, 21, endpoint=True)`). Band centers are geometric means: $\ell_c = \sqrt{\ell_{\mathrm{low}} \cdot \ell_{\mathrm{high}}}$. |
-| `kmax` | `float` or `None` | No | Maximum wavenumber cut in Mpc⁻¹. Converted to $\ell_{\max}$ via $\ell_{\max} = k_{\max} \cdot \chi(\bar{z})$. **Mutually exclusive** with `lmax`. |
-| `lmax` | `float`, `list`, or `None` | No | Direct maximum multipole cut. Scalar (all combos) or list (per-combo). **Mutually exclusive** with `kmax`. |
+| `kmax` | `float`, `list`, or `None` | No | Maximum wavenumber in Mpc⁻¹, converted to $\ell_{\max} = k_{\max}\,\chi(\bar{z})$; see [Scale cuts](#scale-cuts). |
+| `lmax` | `float`, `list`, or `None` | No | Maximum multipole. |
+
+Set at most one of `kmax` and `lmax` (the other may be absent or `None`). Any other key
+raises an error, so a misspelled cut cannot be silently ignored.
 
 ```yaml
 statistics:
@@ -405,6 +430,132 @@ statistics:
 
 ---
 
+### `statistics_real_space`
+
+Real-space correlation functions, used **instead of** `statistics`. This path is
+experimental (Augur warns when it is used). Set
+`Firecrown_Factory.TwoPointFactory.correlation_space: real`.
+
+| Statistic key | Physical observable | Tracer pair convention |
+|---------------|--------------------|-----------------------|
+| `galaxy_shear_xi_plus` | Cosmic shear $\xi_+(\theta)$ | `[src_i, src_j]` |
+| `galaxy_shear_xi_minus` | Cosmic shear $\xi_-(\theta)$ | `[src_i, src_j]` |
+| `galaxy_density_xi` | Galaxy clustering $w(\theta)$ | `[lens_i, lens_j]` |
+| `galaxy_shearDensity_xi_t` | Galaxy-galaxy lensing $\gamma_t(\theta)$ | `[lens_i, src_j]` |
+
+| Key | Type | Required | Description |
+|-----|------|----------|-------------|
+| `tracer_combs` | `list[list[int]]` | Yes | Bin-index pairs. |
+| `theta_edges` | `str` (evaluable) | Yes | Angular bin edges in **arcmin**; centres are geometric means. Each bin's edges are stored in the SACC as a top-hat window. |
+| `theta_min`, `theta_max` | `float`, `list`, or `None` | No | Angular cuts in arcmin. |
+| `r_min`, `r_max` | `float`, `list`, or `None` | No | Comoving cuts in Mpc/h, converted to angles (experimental). Cannot be combined with `theta_min`/`theta_max`. |
+| `ell_for_xi` | `dict` | No | $\ell$ grid for the $C_\ell \to \xi$ transform: `minimum`, `midpoint`, `maximum`, `n_log` (firecrown defaults: 2, 50, 60000, 200). |
+
+No covariance option covers real space yet (see [`cov_options`](#cov_options)); the
+example uses `cov_type: 'none'`. See [srd_y1_3x2_real.yml](srd_y1_3x2_real.yml).
+
+---
+
+### `cmb_lensing`
+
+CMB lensing convergence auto- and cross-spectra, added to the harmonic `statistics`.
+The factory needs a CMB entry:
+
+```yaml
+Firecrown_Factory:
+    TwoPointFactory:
+        cmb_factories:
+            - type_source: default
+              z_source: 1100.0
+              scale: 1.0
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `z_source` | `float` | `1100.0` | Redshift of the CMB source plane. |
+| `noise_cl` | `float` | `0.0` | Reconstruction noise $N_\ell$, constant in $\ell$. Used by the `gaus_internal` and `tjpcov` covariances. |
+| `statistics` | `dict` | — | The CMB statistics below. |
+
+| Statistic key | Physical observable | `tracer_combs` |
+|---------------|--------------------|----------------|
+| `cmb_convergence_cl` | $C_\ell^{\kappa\kappa}$ | `[[]]` |
+| `cmbGalaxy_convergenceDensity_cl` | $C_\ell^{\kappa g}$ with lens bin `i` | `[[0], [1], ...]` |
+| `cmbGalaxy_convergenceShear_cl_e` | $C_\ell^{\kappa \epsilon}$ with source bin `i` | `[[0], [1], ...]` |
+
+Each statistic takes `tracer_combs`, `ell_edges`, `lmax` and `kmax`, as in
+[`statistics`](#statistics). `kmax` is not accepted for `cmb_convergence_cl`.
+
+```yaml
+cmb_lensing:
+    z_source: 1100.0
+    noise_cl: 1.0e-8
+    statistics:
+        cmb_convergence_cl:
+            tracer_combs: [[]]
+            ell_edges: np.geomspace(20, 15000, 21, endpoint=True)
+            lmax: 3000
+        cmbGalaxy_convergenceDensity_cl:
+            tracer_combs: [[0], [1], [2], [3], [4]]
+            ell_edges: np.geomspace(20, 15000, 21, endpoint=True)
+            kmax: 0.201
+```
+
+---
+
+### Scale cuts
+
+These rules apply to `statistics`, `statistics_real_space` and `cmb_lensing.statistics`.
+
+#### Where cuts apply
+
+The data vector and the likelihood are cut separately, as set by the two
+[`general`](#general) flags:
+
+| `ignore_scale_cuts` | `ignore_scale_cuts_likelihood` | Data vector | Likelihood |
+|---|---|---|---|
+| `False` | `False` | cut | cut |
+| `True` | `False` | every bin | cut (needs `Firecrown_Factory`) |
+| `True` | `True` | every bin | every bin |
+| `False` | `True` | — error — | |
+
+In the likelihood, a cut is a firecrown filter that keeps a bin when its $\ell$ (or
+$\theta$) label lies inside the cut, also for bandpowers with windows. Without
+`Firecrown_Factory` there are no filters, and the likelihood uses the data vector as
+stored.
+
+#### Cut values
+
+- **Harmonic** (`lmax`, `kmax`): bins whose centre is at most $\ell_{\max}$ are kept.
+  `kmax` [Mpc⁻¹] becomes $\ell_{\max} = k_{\max}\,\chi(\bar{z})$, with $\bar{z}$ the
+  mean redshift of:
+  - the lens bin, for galaxy-galaxy lensing;
+  - the galaxy bin, for CMB × galaxy;
+  - the nearer of the two bins, for other pairs.
+- **Real space** (`theta_min`/`theta_max` in arcmin, or `r_min`/`r_max` in Mpc/h): bins
+  whose centre lies inside the cuts are kept. An `r` cut becomes
+  $\theta = (r/h)/\chi(\bar{z})$ for each bin of the pair, keeping the more conservative
+  angle: the larger $\theta_{\min}$ and the smaller $\theta_{\max}$.
+- **Lower cuts:** harmonic statistics take upper cuts only for now (`lmin` is not a key);
+  real space takes both.
+
+#### Values per pair
+
+A cut is one number for every pair, `None` (no cut), or a list with one value per
+`tracer_combs` entry. Per-bin lists (one value per tomographic bin) are under
+development and can be misread; avoid them for now.
+
+#### Pairs with no bins left
+
+A pair whose cuts remove every bin is dropped with a warning: from the data vector, or,
+when the data vector keeps every bin, from the likelihood.
+
+#### Covariance
+
+Covariance rows are matched to the data vector by $\ell$ bin, so any combination of cuts
+gets the right rows.
+
+---
+
 ### `fiducial_sacc_path`
 
 Output path for the generated SACC file containing the fiducial data vector and
@@ -420,7 +571,21 @@ fiducial_sacc_path: test_sacc.sacc
 
 Controls covariance matrix generation. The `cov_type` key selects the method.
 
+| `cov_type` | Harmonic galaxy statistics | CMB lensing | Real space |
+|---|---|---|---|
+| `tjpcov` | yes | yes | no |
+| `SRD` | SRD binning and pairs only | no | no |
+| `gaus_internal` (deprecated) | yes | yes | no |
+| `none` | identity | identity | identity |
+
+Where the table says no, those blocks are left empty or the run fails; use
+`cov_type: 'none'` for real space for now. An unrecognized `cov_type` warns and uses the
+identity matrix.
+
 #### Option 1: `gaus_internal` — Analytic Gaussian covariance
+
+**Deprecated:** it emits a `FutureWarning` and will be removed; use `tjpcov`. It
+evaluates $C_\ell$ at the band centres.
 
 ```yaml
 cov_options:
@@ -444,6 +609,9 @@ cov_options:
 |-----|------|-------------|
 | `SRD_cov_path` | `str` | Path to `.npy` file with the covariance matrix. Y1 vs Y10 is auto-detected from the filename. |
 
+The files use the SRD v1 binning, 20 bins with `ell_edges: np.geomspace(20, 15000, 21)`,
+and the SRD tracer pairs, so the data vector must use them too.
+
 #### Option 3: `tjpcov` — TJPCov package
 
 ```yaml
@@ -458,8 +626,20 @@ cov_options:
 | Key | Type | Description |
 |-----|------|-------------|
 | `fsky` | `float` | Fraction of sky. |
-| `IA` | `float` or `None` | IA amplitude for the covariance. |
-| `binning_info.ell_edges` | `str` (evaluable) | Multipole bin edges for TJPCov. |
+| `IA` | `float` or `None` | IA amplitude for the covariance. Without it, the covariance leaves out IA. |
+| `binning_info.ell_edges` | `str` (evaluable) | Multipole bin edges for TJPCov. Must equal the `ell_edges` of every harmonic statistic, including CMB lensing; Augur raises otherwise. |
+| `nproc` | `int` | Worker processes for the covariance blocks (default `1`). At $\ell_{\max} = 15000$ each worker needs about 5 GB of memory. |
+
+The CMB reconstruction noise comes from `cmb_lensing.noise_cl`.
+
+#### Option 4: `none` — Identity matrix
+
+```yaml
+cov_options:
+    cov_type: 'none'
+```
+
+For testing only.
 
 ---
 
@@ -654,7 +834,7 @@ Running a full Augur pipeline produces the following files:
 
 1. **Set environment variables** — e.g. `export AUGUR_DIR=/path/to/augur`.
 2. **Prepare $n(z)$ files** — either use SRD analytic forms or provide text/numpy files.
-3. **Choose a covariance** — `gaus_internal` for quick runs, `SRD` for pre-computed, or `tjpcov` for on-the-fly.
+3. **Choose a covariance** — `tjpcov` (computed on the fly), or `SRD` for the pre-computed SRD binning. `gaus_internal` still works but is deprecated.
 4. **Define systematics** — set fiducial values for all nuisance parameters you plan to vary.
 5. **Configure the factory** — use `Firecrown_Factory` to specify which systematics enter the likelihood.
 6. **Select Fisher parameters** — list parameters to vary in `fisher.parameters` with `[min, fid, max]`.
@@ -670,11 +850,14 @@ for complete working examples.
 
 | File | Description |
 |------|-------------|
-| [config_test.yml](config_test.yml) | Test config combining legacy-path source/lens keys with `Firecrown_Factory`. |
+| [config_test.yml](config_test.yml) | Small test configuration (factory path, SRD covariance). |
 | [srd_y1_3x2.yml](srd_y1_3x2.yml) | SRD Year 1 3×2pt (factory path). |
 | [srd_y10_3x2.yml](srd_y10_3x2.yml) | SRD Year 10 3×2pt (factory path). |
 | [srd_y1_3x2_mg.yml](srd_y1_3x2_mg.yml) | SRD Year 1 3×2pt with modified gravity ($\mu$–$\Sigma$). |
+| [srd_y1_3x2_real.yml](srd_y1_3x2_real.yml) | SRD Year 1 cosmic shear in real space ($\xi_\pm$). |
+| [srd_y1_cmb_lensing_tjpcov.yml](srd_y1_cmb_lensing_tjpcov.yml) | CMB lensing only, with TJPCov covariance. |
+| [srd_y1_3x2pt_cmb_lensing_tjpcov.yml](srd_y1_3x2pt_cmb_lensing_tjpcov.yml) | SRD Year 1 3×2pt plus CMB lensing, with TJPCov covariance. |
+| [run_cmb_lensing_tjpcov.py](run_cmb_lensing_tjpcov.py), [run_joint_3x2pt_cmb_lensing_tjpcov.py](run_joint_3x2pt_cmb_lensing_tjpcov.py) | Scripts running the two CMB lensing forecasts. |
 | [srd_y1_3x2_like.py](srd_y1_3x2_like.py) | CosmoSIS likelihood module that wraps `augur.generate`. |
 | [srd_y1_3x2_cosmosis.ini](srd_y1_3x2_cosmosis.ini) | CosmoSIS pipeline config for sampling with Augur's likelihood. |
 | [srd_y1_3x2_values.ini](srd_y1_3x2_values.ini) | CosmoSIS parameter priors/values. |
-| `cov_srd/` | Helper scripts for generating SRD covariance matrices with TJPCov. |

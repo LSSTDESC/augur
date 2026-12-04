@@ -9,6 +9,18 @@ from augur.utils.config_io import parse_array
 logger = logging.getLogger(__name__)
 
 
+def bin_positions(ells, edges):
+    """Position of each bandpower ell in the full binning set by *edges*.
+
+    Lets a cut data vector pick its own rows of a covariance built for every bin, so
+    lower cuts land on the right bins as well as upper ones.
+    """
+    pos = np.searchsorted(edges, ells, side='right') - 1
+    if np.any((pos < 0) | (pos >= len(edges) - 1)):
+        raise ValueError(f'Data-vector ells {ells} fall outside the covariance ell binning.')
+    return pos
+
+
 def get_noise_power(config, S, tracer_name, return_ndens=False):
     """ Returns noise power for tracer
 
@@ -63,14 +75,14 @@ def get_noise_power(config, S, tracer_name, return_ndens=False):
     keyw, section = ('src', 'sources') if 'src' in tracer_name else ('lens', 'lenses')
     ndens = parse_array(config[section]['ndens'])
     nbins = len(nz_all[keyw])
-    if ndens.ndim == 0:
+    if ndens.shape == ():
         # Split between the tomographic bins
         if ndens <= 0:
             raise ValueError(f"ndens for {keyw} must be positive.")
         nz = np.array(nz_all[keyw])
         norm = np.sum(nz, axis=1)/np.sum(nz)
         ndens = float(ndens * norm[tracer_bin])
-    elif ndens.ndim == (nbins,):
+    elif ndens.shape == (nbins,):
         # Individually-defined number densities for each tomographic bin
         if not np.all(ndens > 0):
             raise ValueError(f"ndens for {keyw} must be positive.")
@@ -93,119 +105,6 @@ def get_noise_power(config, S, tracer_name, return_ndens=False):
         return noise_power, ndens
     else:
         return noise_power
-
-
-def get_cluster_noise_power(config, S, cluster_tracer_name, return_cluster_density=False):
-    """
-    Compute cluster shot noise (Poisson fluctuation noise) for TJPCov.
-
-    Cluster counts have Poisson shot noise proportional to 1/N_cluster.
-    TJPCov's ClusterCountsGaussian computes this automatically from redshift
-    and richness bin definitions in the SACC tracer metadata.
-
-    This function provides a placeholder interface for Augur to extract or
-    configure cluster-specific noise parameters. Currently, TJPCov handles
-    the full computation internally via the Halo Mass Function and Mass-Richness
-    relation, so this mainly returns a flag indicating that cluster noise is
-    handled separately.
-
-    Parameters:
-    -----------
-    config : dict
-        Augur configuration dictionary.
-    S : sacc.Sacc
-        SACC object containing cluster tracers.
-    cluster_tracer_name : str
-        Name of the cluster tracer (e.g., 'cluster_0').
-    return_cluster_density : bool
-        If True, also return an effective cluster density estimate.
-
-    Returns:
-    --------
-    noise : float
-        Placeholder noise value (TJPCov computes actual shot noise).
-        Returns 0.0 as a signal that cluster noise is handled by TJPCov.
-    cluster_density : float, optional
-        Estimated cluster number density if return_cluster_density=True.
-    """
-    # Cluster noise is handled internally by TJPCov via ClusterCountsGaussian.
-    # This function exists as an interface for future cluster-specific
-    # configuration (e.g., if Augur needs to override TJPCov defaults).
-
-    # tracer_obj = S.get_tracer(cluster_tracer_name)
-
-    # Estimate cluster density if available from config
-    cluster_density = config.get('cluster_counts', {}).get('ndens', 0.0)
-
-    if return_cluster_density:
-        return 0.0, cluster_density
-    return 0.0
-
-
-def get_cluster_properties(config, S):
-    """
-    Extract cluster tracer metadata and properties from SACC for TJPCov.
-
-    TJPCov's ClusterCountsGaussian and ClusterCountsSSC extract
-    cluster properties automatically via load_from_sacc(). This function
-    provides a reference point for Augur to cross-check or override
-    cluster-specific settings (e.g., min_halo_mass, has_mproxy).
-
-    Parameters:
-    -----------
-    config : dict
-        Augur configuration dictionary with optional cluster_counts section.
-    S : sacc.Sacc
-        SACC object with cluster tracers and data points.
-
-    Returns:
-    --------
-    cluster_info : dict
-        Dictionary with cluster metadata:
-        - 'tracer_names': list of cluster tracer names in SACC
-        - 'z_bins': list of (z_min, z_max) tuples
-        - 'richness_bins': list of (log10_lambda_min, log10_lambda_max) tuples
-        - 'survey_area': survey area in steradians
-        - 'min_halo_mass': minimum mass for integration (from config or default 1e13)
-    """
-    cluster_info = {}
-
-    # Find all cluster tracers and bin definitions
-    # cluster_tracers = []
-    z_bins = []
-    richness_bins = []
-
-    for tracer in S.tracers:
-        tracer_obj = S.get_tracer(tracer)
-
-        # Identify bin_z tracers
-        if hasattr(tracer_obj, 'quantity') and tracer_obj.quantity == 'redshift':
-            # Assuming tracer has (z_min, z_max) or similar metadata
-            z_bins.append(tracer)
-
-        # Identify richness/lambda bin tracers
-        if hasattr(tracer_obj, 'quantity') and 'richness' in str(tracer_obj.quantity).lower():
-            richness_bins.append(tracer)
-
-        # Identify cluster data tracers (those in cluster_counts data points)
-        # This is detected via SACC data type, done at covariance.py level
-
-    cluster_info['z_bins'] = z_bins
-    cluster_info['richness_bins'] = richness_bins
-    cluster_info['min_halo_mass'] = config.get('cluster_counts', {}).get('min_halo_mass', 1e13)
-    cluster_info['has_mproxy'] = config.get('cluster_counts', {}).get('has_mproxy', True)
-
-    # Extract survey area from survey tracer or assume full sky
-    survey_area = 4 * np.pi  # Full sky in steradians
-    for tracer in S.tracers:
-        tracer_obj = S.get_tracer(tracer)
-        if hasattr(tracer_obj, 'quantity') and tracer_obj.quantity == 'survey_area':
-            survey_area = tracer_obj.scale  # If SACC stores it as a scale factor
-            break
-
-    cluster_info['survey_area'] = survey_area
-
-    return cluster_info
 
 
 def get_gaus_cov(S, lk, cosmo, fsky, config):
@@ -260,13 +159,16 @@ def get_gaus_cov(S, lk, cosmo, fsky, config):
         return get_noise_power(config, S, tr_a_name)
 
     # Loop over statistic in the likelihood (assuming 3x2pt so far)
+    # Bandpower labels; statistic.ells is the window's ell grid when windows are used.
+    ells_all = np.array(S.get_tag('ell'), dtype=float)
     for i, myst1 in enumerate(lk.statistics):
         myst1 = myst1.statistic
         tr1_name = myst1.source0.sacc_tracer
         tr2_name = myst1.source1.sacc_tracer
         tr1 = myst1.source0.tracers[0].ccl_tracer  # Pulling out the tracers
         tr2 = myst1.source1.tracers[0].ccl_tracer
-        ell12 = myst1.ells
+        edges12 = ell_edges_by_stat[myst1.sacc_data_type]
+        pos12 = bin_positions(ells_all[myst1.sacc_indices], edges12)
         # Loop over upper-triangle and fill lower-triangle by symmetry
         for j in range(i, len(lk.statistics)):
             myst2 = lk.statistics[j]
@@ -275,15 +177,12 @@ def get_gaus_cov(S, lk, cosmo, fsky, config):
             tr4_name = myst2.source1.sacc_tracer
             tr3 = myst2.source0.tracers[0].ccl_tracer
             tr4 = myst2.source1.tracers[0].ccl_tracer
-            ell34 = myst2.ells
-            # Assuming that everything has the same ell-edges and we are just changing the length
-            # TODO update this for a more general case
-            if len(ell34) < len(ell12):
-                ells_here = ell34
-                stat_here = myst2.sacc_data_type
-            else:
-                ells_here = ell12
-                stat_here = myst1.sacc_data_type
+            pos34 = bin_positions(ells_all[myst2.sacc_indices],
+                                  ell_edges_by_stat[myst2.sacc_data_type])
+            # The Gaussian covariance is diagonal in ell: pair the bins both statistics kept
+            # (all probes share the same ell_edges).
+            common, k12, k34 = np.intersect1d(pos12, pos34, return_indices=True)
+            ells_here = ells_all[myst1.sacc_indices][k12]
             # Get the necessary Cls
             cls13 = ccl.angular_cl(cosmo, tr1, tr3, ells_here)
             cls24 = ccl.angular_cl(cosmo, tr2, tr4, ells_here)
@@ -298,16 +197,12 @@ def get_gaus_cov(S, lk, cosmo, fsky, config):
             cls23 += _noise_between(tr2_name, tr3_name)
 
             # Normalization factor
-            dell = np.diff(ell_edges_by_stat[stat_here])[:len(ells_here)]
+            dell = np.diff(edges12)[common]
             norm = dell*(2*ells_here+1)*fsky
             cov_here = cls13*cls24 + cls14*cls23
             cov_here /= norm
-            # The following lines only work if the ell-edges are constant across the probes
-            # and we just vary the length
-            n_ells = min(len(ell12), len(ell34))
-            # Use the sacc indices to write the matrix in the correct order
-            cov_all[myst1.sacc_indices[:n_ells], myst2.sacc_indices[:n_ells]] = cov_here[:n_ells]
-            cov_all[myst2.sacc_indices[:n_ells], myst1.sacc_indices[:n_ells]] = cov_here[:n_ells]
+            cov_all[myst1.sacc_indices[k12], myst2.sacc_indices[k34]] = cov_here
+            cov_all[myst2.sacc_indices[k34], myst1.sacc_indices[k12]] = cov_here
     return cov_all
 
 
@@ -333,6 +228,8 @@ def get_SRD_cov(config, S):
         raise ValueError('SRD_cov_path is needed to use SRD covariance.')
     cov_in = np.load(config['SRD_cov_path'])
     ncls = 20
+    srd_ell_edges = np.geomspace(20, 15000, ncls + 1)  # SRD v1: 20 log bins in ell 20-15000
+    ells_all = np.array(S.get_tag('ell'), dtype=float)
     # Data combinations for Y1 as per SRD v1
     data_combs_y1 = [('src0', 'src0'), ('src0', 'src1'), ('src0', 'src2'), ('src0', 'src3'),
                      ('src0', 'src4'), ('src1', 'src1'), ('src1', 'src2'), ('src1', 'src3'),
@@ -371,12 +268,12 @@ def get_SRD_cov(config, S):
     for i, comb1 in enumerate(data_combs):
         dtype_here1 = S.get_data_types(tracers=comb1)[0]
         inds1 = S.indices(data_type=dtype_here1, tracers=comb1)
+        rows = ncls*i + bin_positions(ells_all[inds1], srd_ell_edges)
         for j, comb2 in enumerate(data_combs):
             dtype_here2 = S.get_data_types(tracers=comb2)[0]
             inds2 = S.indices(data_type=dtype_here2, tracers=comb2)
-            inds_all = np.meshgrid(inds1, inds2)
-            cov_sacc_all[inds_all[0].T, inds_all[1].T] = cov_in[ncls*i:ncls*i+len(inds1),
-                                                                ncls*j:ncls*j+len(inds2)]
+            cols = ncls*j + bin_positions(ells_all[inds2], srd_ell_edges)
+            cov_sacc_all[np.ix_(inds1, inds2)] = cov_in[np.ix_(rows, cols)]
     return cov_sacc_all
 
 

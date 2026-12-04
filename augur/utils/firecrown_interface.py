@@ -1,21 +1,21 @@
 import numpy as np
 import pyccl as ccl
 
-from firecrown.modeling_tools import ModelingTools
 from firecrown.likelihood.factories import (
     DataSourceSacc,
     TwoPointExperiment,
     TwoPointFactory,
 )
 
-from firecrown.ccl_factory import (
+from firecrown.modeling_tools import (
+    ModelingTools,
     CCLFactory,
     CCLCreationMode,
     CCLPureModeTransferFunction,
     CAMBExtraParams,
     PoweSpecAmplitudeParameter,
 )
-from firecrown.metadata_types import Galaxies, CMB
+from firecrown.metadata_types import Galaxies, CMB, TwoPointFilterMethod
 from firecrown.data_functions import TwoPointBinFilterCollection, TwoPointBinFilter
 from copy import deepcopy
 import warnings
@@ -61,6 +61,18 @@ TP_FILTER_REGISTRY = {
 # 'sum' is excluded on purpose, see _create_ccl_factory.
 NEUTRINO_MASS_SPLITS = ('equal', 'normal', 'inverted', 'single', 'list')
 
+HMCODE_PARAMS = ('HMCode_logT_AGN', 'HMCode_eta_baryon', 'HMCode_A_baryon')
+
+
+def _check_hmcode_sources(camb_cfg, sys_cfg):
+    """
+    HMCode values belong under `systematics:`; a copy in the CAMB block may only repeat them.
+    """
+    for name in HMCODE_PARAMS:
+        if name in camb_cfg and name in sys_cfg and not np.isclose(camb_cfg[name], sys_cfg[name]):
+            raise ValueError(f"{name} is {sys_cfg[name]} under systematics but {camb_cfg[name]} "
+                             "under cosmo: extra_parameters: camb. Set it under systematics only.")
+
 
 def _create_ccl_factory(config):
     """
@@ -98,6 +110,7 @@ def _create_ccl_factory(config):
         if extra_params is not None:
             extra_params_camb = extra_params.get("camb", None)
             if extra_params_camb is not None:
+                _check_hmcode_sources(extra_params_camb, config.get('systematics') or {})
                 camb_extra = CAMBExtraParams(**extra_params_camb)
                 if 'halofit_version' in extra_params_camb.keys() and require_nl:
                     halofit_version = extra_params_camb['halofit_version']
@@ -381,7 +394,16 @@ def load_likelihood_from_yaml(config, ccl_factory, S, filters=[]):
     return lk
 
 
-def create_twopoint_filter(combo_name, tr1, tr2, cut_low, cut_high):
+def create_twopoint_filter(combo_name, tr1, tr2, cut_low, cut_high,
+                           method=TwoPointFilterMethod.LABEL):
+    """
+    Firecrown filter keeping the bins of a pair whose ell (or theta) label is within the cuts.
+
+    ``LABEL`` filters windowed bandpowers by their label, the rule used to choose which
+    bands the data vector stores. Firecrown's default, ``SUPPORT``, would instead need
+    99.9% of a window's weight inside the cut, which NaMaster windows (and the last
+    stored top-hat band) do not have. Unwindowed and real-space data ignore ``method``.
+    """
     info = TP_FILTER_REGISTRY.get(combo_name, None)
     if info is None:
         raise ValueError(f"Unknown two point combination '{combo_name}'")
@@ -393,5 +415,6 @@ def create_twopoint_filter(combo_name, tr1, tr2, cut_low, cut_high):
                 measurement2=m2,
                 lower=cut_low,
                 upper=cut_high,
+                method=method,
             )
     return filter

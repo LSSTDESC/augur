@@ -76,18 +76,19 @@ def add_data_points(S, data_type, tracer1, tracer2, x, y, window=None):
 def extract_x_and_windows(S, data_type, tracer1, tracer2):
     """Return ``(x_values, window_or_None)`` from a placeholder SACC.
 
-    For harmonic data types this returns (ell, bandpower_window),
-    for real-space it returns (theta, None).
+    For harmonic data types this returns (ell, bandpower_window); for real space,
+    (theta, the per-bin windows), so the bin edges survive the refill.
     """
     space = classify_data_type(data_type)
+    idx = S.indices(data_type=data_type, tracers=(tracer1, tracer2))
     if space == 'harmonic':
-        idx = S.indices(tracers=(tracer1, tracer2))
         window = S.get_bandpower_windows(idx)
         x_vals, _ = S.get_ell_cl(data_type, tracer1, tracer2)
         return x_vals, window
     if space == 'real_space':
         x_vals, _ = S.get_theta_xi(data_type, tracer1, tracer2)
-        return x_vals, None
+        windows = [S.data[i].get_tag('window') for i in idx]
+        return x_vals, (windows if all(w is not None for w in windows) else None)
     raise ValueError(
         f"Data type '{data_type}' is not a two-point statistic."
     )
