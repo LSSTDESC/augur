@@ -8,7 +8,7 @@ Augur is a wrapper to firecrown that generates synthetic datasets of abitrary co
 
 ## Installation
 
-**Note:** Augur requires `firecrown`, which is only available via conda. You must install `firecrown` in a conda environment before installing Augur.
+**Note:** Augur requires `firecrown` 1.16.0 or newer, which is only available via conda, and therefore Python 3.12 or newer. You must install `firecrown` in a conda environment before installing Augur. Importing Augur with an older `firecrown` raises an `ImportError`. An editable `firecrown` checkout reports the version recorded when it was installed, so rerun `python -m pip install --no-deps -e .` in it after updating it.
 
 ### Via conda (recommended)
 
@@ -27,7 +27,7 @@ conda install lsstdesc-augur -c conda-forge
 
 ### Via pip (after conda setup)
 
-If you already have `firecrown` (version newer than 1.14) installed via conda, you can install Augur with pip:
+If you already have `firecrown` (version 1.16.0 or newer) installed via conda, you can install Augur with pip:
 
 ```bash
 pip install .
@@ -39,9 +39,7 @@ Or for development:
 pip install -e .
 ```
 
-**Legacy methods** (not recommended):
-- `pip install augur/` (requires firecrown pre-installed)
-- `python setup.py install` (requires firecrown pre-installed)
+`python setup.py install` is deprecated by setuptools; use one of the `pip` commands above.
 
 This step-by-step installaion shows you how to get a working environment with `firecrown` and `augur` that you can hack away efficiently.
 
@@ -159,10 +157,21 @@ python -m pip install --no-deps --editable ${PWD}
 
 ## Usage
 
-`augur` has changed from its initial version and currently only contains a
-`generate` stage where it creates the firecrown-likelihood object and fiducial data vector as specified by the configuration file passed to this stage.
+Augur runs in three stages, all set by one configuration file:
 
-The user can create configuration files to fit their specific purposes following the example configuration files in the [`examples`](./examples) subdirectory. Please refer to the [`config_guide`](./examples/config_guide.md) to set up an analysis for your specific science case. We show a quick example of how to obtain a likelihood object from an example configuration file.
+1. `generate` builds the firecrown likelihood, and a SACC file with the fiducial data vector and covariance.
+2. `Analyze` computes the Fisher matrix and Fisher biases.
+3. `postprocess` makes triangle plots and a LaTeX table of the results.
+
+From the command line, `augur config.yml` runs all the stages the file configures.
+
+Write configuration files following the examples in the [`examples`](./examples) subdirectory. The [`config_guide`](./examples/config_guide.md) describes every option, including:
+- harmonic-space, real-space and CMB lensing statistics;
+- scale cuts;
+- covariance options (`gaus_internal` is deprecated in favour of `tjpcov`);
+- reusing an existing SACC file through `generate(..., use_sacc=...)`.
+
+We show a quick example of how to obtain a likelihood object from an example configuration file.
 
 ```
 from augur.generate import generate
@@ -179,6 +188,20 @@ ao = Analyze('./examples/config_test.yml')
 ao.get_fisher_bias(method='5pt_stencil')  # This command computes the derivates+Fisher matrices+fisher bias
 print(ao.Fij, ao.bi)  # These are the values of the Fisher matrix, Fij, and Fisher biases bi
 ```
+
+## Running the tests
+
+```bash
+cd ${AUGUR_DIR}
+pytest augur/tests
+```
+
+- **`AUGUR_DIR`:** the tests need it set, as in the installation steps above.
+- **Output files:** they write `test_sacc.sacc`, `fisher.dat` and `pars.dat` (plus their companion files) into the working directory, overwriting any you keep there.
+- **Run time:** `augur/tests/test_analyze.py` takes about 10 minutes; the rest take about a minute.
+- **Golden regression tests:** `augur/tests/test_golden.py` runs the small configs in `augur/tests/golden/` through `generate` and `Analyze`. It compares the data vector, covariance, Fisher matrix (with and without priors) and Fisher bias with stored values, so it fails when a change alters the results. If the change is meant to, regenerate the values with `python augur/tests/golden/make_golden.py` and say why in the commit message.
+- **Deprecated firecrown imports:** `pyproject.toml` turns their deprecation warnings into errors, so a deprecated import path fails the suite.
+- **Memory:** TJPCov covariances at the SRD multipole range need about 5 GB per `cov_options.nproc` worker.
 
 ## Example run for SRD Y1
 We also include example configuration files for `cosmosis` to reproduce the results from the [LSST DESC Science Requirements Document](https://arxiv.org/pdf/1809.01669.pdf).
