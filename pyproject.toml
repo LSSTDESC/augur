@@ -12,7 +12,7 @@ authors = [
 description = "DESC Cosmology Forecasting Tool"
 readme = "README.md"
 license = {file = "LICENSE"}
-requires-python = ">=3.11"
+requires-python = ">=3.12"  # firecrown 1.16 needs 3.12
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",
@@ -26,14 +26,21 @@ dependencies = [
     "qp-prob",
     "scipy>1.12",
     "numdifftools",
-    "tjpcov",
+    "tjpcov>=0.5.1",
     "pyccl>=3.3.1",
     "numpy>=2.0",
     "astropy",
     "matplotlib",
     "pandas",
-    "lsstdesc-crow"
+    "lsstdesc-crow",
+    "sacc>=2.4",
+    "derivkit",
+    "threadpoolctl",
+    "pyyaml",
+    "packaging"
 ]
+# firecrown>=1.16.0 is also required but is distributed through conda-forge
+# only; see environment.yml. augur/__init__.py checks the version at import.
 
 [project.urls]
 Homepage = "https://github.com/LSSTDESC/augur"
@@ -49,3 +56,7 @@ augur = ["*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "augur._version.__version__"}
+
+[tool.pytest.ini_options]
+# Fail on deprecated firecrown imports so old module paths do not creep back in.
+filterwarnings = ["error:.*firecrown.*deprecated:DeprecationWarning"]
