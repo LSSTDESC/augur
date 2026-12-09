@@ -3,7 +3,8 @@ import numpy as np
 import pyccl as ccl
 from augur.utils.diff_utils import five_pt_stencil
 from augur import generate
-from augur.utils.config_io import _check_path_exists, parse_config
+from augur.utils.config_io import (_check_path_exists, parse_config, read_fisher_from_file,
+                                   write_fisher_to_file)
 from augur.utils.theory_utils import compute_new_theory_vector
 from astropy.table import Table
 import warnings
@@ -1110,10 +1111,10 @@ class Analyze(object):
             self.Fij = J.T @ self.Fij @ J
 
             if save_txt:
-                np.savetxt(_check_path_exists(self.config['output']), self.Fij)
-                tab_out = Table(save_vals, names=save_names)
-                tab_out.write(_check_path_exists(self.config['fid_output']),
-                              format='ascii', overwrite=True)
+                fid_values = dict(zip(self.fisher_pars, self._fisher_fid_values()))
+                write_fisher_to_file(self.Fij, self.fisher_pars, fid_values,
+                                     _check_path_exists(self.config['output']),
+                                     _check_path_exists(self.config['fid_output']))
                 fid = self.f(self.x, self.var_pars, self.pars_fid, self.req_params)
                 np.savetxt(_check_path_exists(self.config['output']+".theory_vector"), fid)
                 np.savetxt(_check_path_exists(self.config['output']+".derivatives"),
