@@ -265,6 +265,10 @@ def test_derivative_probe_drop_per_method():
     assert _derivative_probe_drop('derivkit', None, {}, 0.06) == pytest.approx(0.001)
     assert _derivative_probe_drop('derivkit', None, {'spacing': '5%'}, 0.12) \
         == pytest.approx(0.006)
+    # With per-parameter steps: the adaptive grid spans x0 +- step, the finite
+    # stencil x0 +- 2 * step.
+    assert _derivative_probe_drop('derivkit', 0.02, {}, 0.12) == 0.02
+    assert _derivative_probe_drop('derivkit', 0.02, {'method': 'finite'}, 0.12) == 0.04
 
 
 @requires_derivkit

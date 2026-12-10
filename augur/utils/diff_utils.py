@@ -55,7 +55,7 @@ def five_pt_stencil(f, x0, h=1e-4):
         # Evaluate function at central point first
         f0 = f(x0)
         if not np.isfinite(f0).all():
-            warnings.warn(f"Function evaluation at x0 returns non-finite values: {f0}")
+            warnings.warn("Function evaluation at x0 returns non-finite values: %s", f0)
     except Exception as e:
         raise RuntimeError(f"Function evaluation failed at x0: {e}")
 
@@ -70,13 +70,13 @@ def five_pt_stencil(f, x0, h=1e-4):
             # Check for non-finite values
             for val, label in [(fm2, 'x0-2h'), (fm1, 'x0-h'), (fp1, 'x0+h'), (fp2, 'x0+2h')]:
                 if not np.isfinite(val).all():
-                    warnings.warn(f"Function evaluation at {label} returns non-finite "
-                                  f"values: {val}")
+                    warnings.warn("Function evaluation at %s returns non-finite values: %s",
+                                  label, val)
 
             der = 1./(12.*h)*(fm2 - 8.*fm1 + 8.*fp1 - fp2)
 
             if not np.isfinite(der).all():
-                warnings.warn(f"Derivative calculation produced non-finite values: {der}")
+                warnings.warn("Derivative calculation produced non-finite values: %s", der)
 
             return der
 
@@ -86,7 +86,7 @@ def five_pt_stencil(f, x0, h=1e-4):
     elif isinstance(x0, np.ndarray):
         if x0.ndim == 1:
             try:
-                # Vector case - create perturbation matrices (row i moves x_i by h_i)
+                # Vector case - create perturbation matrices
                 n_components = len(x0)
                 xp2 = x0 + 2.*h*np.identity(n_components, dtype=np.float64)[:, None]
                 xm2 = x0 - 2.*h*np.identity(n_components, dtype=np.float64)[:, None]
@@ -108,7 +108,7 @@ def five_pt_stencil(f, x0, h=1e-4):
                 for vals, label in [(fm2_vals, 'x-2h'), (fm1_vals, 'x-h'),
                                     (fp1_vals, 'x+h'), (fp2_vals, 'x+2h')]:
                     if not np.isfinite(vals).all():
-                        warnings.warn(f"Function evaluations at {label} contain non-finite values")
+                        warnings.warn("Function evaluations at %s contain non-finite values", label)
 
                 diff = fm2_vals - 8.*fm1_vals + 8.*fp1_vals - fp2_vals
                 der = 1./(12.*h.reshape(h.shape + (1,) * (diff.ndim - 1)))*diff
