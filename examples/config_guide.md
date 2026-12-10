@@ -677,9 +677,27 @@ stepping. A scalar value can also be given as the fiducial.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `step` | `float` | `0.01` | Step size for numerical differentiation. |
+| `step` | `float` or `dict` | `0.01` | Step size for numerical differentiation: one number for every parameter, or a mapping from parameter name to step (see below). |
+| `norm_step` | `bool` | `False` | If `true`, steps are fractions of each parameter's bounds width (max − min), so every varied parameter needs `[min, fiducial, max]`. Not applied to `'derivkit'`. The `norm_step` argument of `Analyze` overrides this. |
 | `derivative_method` | `str` | `'numdifftools'` | Method for numerical derivatives. Options: `'5pt_stencil'`, `'numdifftools'`, `'derivkit'`. |
 | `derivative_args` | `dict` | `{}` | Extra keyword arguments passed to the derivative calculator (used with `'derivkit'`). |
+
+```yaml
+fisher:
+    step: {A_s: 2.e-11, wa: 0.05}          # the rest get the default
+    step: {default: 1.e-3, A_s: 2.e-11}    # with a default of your own
+```
+
+Parameters a mapping leaves out get `0.01`, and Augur warns if that would step a
+parameter through zero (for example `A_s`).
+
+With `'derivkit'`, a single `step` is ignored, since derivkit samples as
+`derivative_args` says. A mapping gives each parameter its own absolute step, for the
+`'adaptive'` (the half-width of the sampling grid) and `'finite'` (the stencil step)
+engines only. It works for any fiducial value, zero included, so leave `spacing`,
+`stepsize`, `base_abs` and `domain` out of `derivative_args`. derivkit takes one spacing
+for every parameter, so Augur differentiates in rescaled units, `x = fiducial + step * u`,
+at a spacing of 1, and converts back.
 
 ##### Using `derivkit`
 
@@ -705,7 +723,7 @@ For `method: 'adaptive'` (the default engine), the most commonly-used remaining 
 |-----|------|-------------|
 | `n_points` | `int` | Number of points in the local sampling grid used to fit the polynomial. |
 | `spacing` | `float` or `str` | Half-width of the sample grid around each parameter's fiducial value: an absolute float, a percentage string (e.g. `'1%'`), or `'auto'` (derivkit picks a scale from `x0`). |
-| `base_abs` | `float` | Absolute floor for `spacing` when a fiducial value is close to zero. |
+| `base_abs` | `float` | Absolute floor for `spacing` when a fiducial value is close to zero. It applies to every parameter, so a floor small enough for `A_s` would also be the half-width of every parameter whose fiducial is zero (`wa`, photo-z shifts, multiplicative biases); give such runs a per-parameter `step` instead. |
 | `ridge` | `float` | Ridge regularization added to the polynomial fit to stabilize it when the fit is ill-conditioned; `0.0` disables it. |
 | `domain` | `tuple` | Optional `(lo, hi)` bounds so the sample grid stays inside a valid parameter range. |
 | `return_error` | `bool` | If `True`, also returns an RMS-residual error estimate alongside each derivative. |

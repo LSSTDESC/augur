@@ -22,6 +22,8 @@ def five_pt_stencil(f, x0, h=1e-4):
         Reference point at which to compute the derivative of f.
         It can be a float, a list (with len = Ncomponents) or an
         np.ndarray with shape (Ncomponents).
+    h : float or array_like
+        Step size: one for every component of x0, or one per component.
 
     Returns:
     --------
@@ -33,11 +35,12 @@ def five_pt_stencil(f, x0, h=1e-4):
     if not callable(f):
         raise ValueError("f must be callable")
 
-    if not isinstance(h, (int, float)) or h <= 0:
-        raise ValueError("h must be a positive number")
+    h = np.asarray(h, dtype=np.float64)
+    if h.ndim > 1 or not np.all(np.isfinite(h) & (h > 0)):
+        raise ValueError("h must be a positive number, or one per component of x0")
 
-    if h < 1e-12:
-        warnings.warn("Step size h=%g is very small, may cause numerical instability", h)
+    if np.any(h < 1e-12):
+        warnings.warn(f"Step size h={h} is very small, may cause numerical instability")
 
     # Convert x0 to numpy array if needed
     if isinstance(x0, list):
@@ -107,7 +110,8 @@ def five_pt_stencil(f, x0, h=1e-4):
                     if not np.isfinite(vals).all():
                         warnings.warn("Function evaluations at %s contain non-finite values", label)
 
-                der = 1./(12.*h)*(fm2_vals - 8.*fm1_vals + 8.*fp1_vals - fp2_vals)
+                diff = fm2_vals - 8.*fm1_vals + 8.*fp1_vals - fp2_vals
+                der = 1./(12.*h.reshape(h.shape + (1,) * (diff.ndim - 1)))*diff
 
                 if not np.isfinite(der).all():
                     warnings.warn("Derivative calculation produced non-finite values")

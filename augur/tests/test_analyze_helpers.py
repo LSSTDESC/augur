@@ -259,32 +259,23 @@ def test_derivative_probe_drop_per_method():
     assert _derivative_probe_drop('5pt_stencil', 0.006, {}, 0.12) == pytest.approx(0.012)
     assert _derivative_probe_drop('numdifftools', 0.006, {}, 0.12) == pytest.approx(0.012)
     pytest.importorskip('derivkit')
-    # derivkit ignores `step` entirely: its half-width is max(frac*|x0|, base_abs).
-    assert _derivative_probe_drop('derivkit', 0.006, {}, 0.12) == pytest.approx(0.0012)
-    assert _derivative_probe_drop('derivkit', 0.006, {}, 0.06) == pytest.approx(0.001)
-    assert _derivative_probe_drop('derivkit', 0.006, {'spacing': '5%'}, 0.12) \
+    # Without per-parameter steps derivkit gets no step: its half-width is
+    # max(frac*|x0|, base_abs).
+    assert _derivative_probe_drop('derivkit', None, {}, 0.12) == pytest.approx(0.0012)
+    assert _derivative_probe_drop('derivkit', None, {}, 0.06) == pytest.approx(0.001)
+    assert _derivative_probe_drop('derivkit', None, {'spacing': '5%'}, 0.12) \
         == pytest.approx(0.006)
+    # With per-parameter steps: the adaptive grid spans x0 +- step, the finite
+    # stencil x0 +- 2 * step.
+    assert _derivative_probe_drop('derivkit', 0.02, {}, 0.12) == 0.02
+    assert _derivative_probe_drop('derivkit', 0.02, {'method': 'finite'}, 0.12) == 0.04
 
 
 @requires_derivkit
-def test_derivative_probe_drop_reads_per_parameter_base_abs():
-    # With base_abs given per parameter, the guard must use the floor the m_nu column
-    # is actually built with, not the default and not another parameter's value.
-    args = {'spacing': '1%', 'base_abs': {'m_nu': 5e-3, 'default': 1e-12}}
-    assert _derivative_probe_drop('derivkit', 0.006, args, 0.06, par='m_nu') \
-        == pytest.approx(5e-3)
-    args = {'spacing': '1%', 'base_abs': {'A_s': 1e-12, 'default': 1e-3}}
-    assert _derivative_probe_drop('derivkit', 0.006, args, 0.06, par='m_nu') \
-        == pytest.approx(1e-3)
-
-
-@requires_derivkit
-def test_per_parameter_base_abs_below_floor_raises():
+def test_per_parameter_derivkit_step_below_floor_raises():
     pars = {'Omega_c': 0.2, 'Omega_b': 0.05, 'h': 0.7, 'm_nu': 0.004,
             'mass_split': 'equal'}
-    cfg = {'derivative_method': 'derivkit',
-           'derivative_args': {'spacing': '1%',
-                               'base_abs': {'m_nu': 5e-3, 'default': 1e-12}}}
+    cfg = {'derivative_method': 'derivkit', 'step': {'m_nu': 5e-3, 'default': 1e-3}}
     with pytest.raises(ValueError, match='admits no total neutrino mass'):
         make_analyze(['Omega_c', 'm_nu'], pars, extra_fisher_cfg=cfg)
 
