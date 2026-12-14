@@ -6,7 +6,7 @@ import pytest
 
 from augur.analyze import Analyze
 from augur.utils.diff_utils import five_pt_stencil
-from augur.tests.test_analyze_helpers import DummyTools
+from augur.tests.test_analyze_helpers import DummyLikelihood, DummyTools
 
 AMP = 2.1e-9
 BOUNDS = {'Omega_c': [0.06, 0.27, 0.46], 'A_s': [1.e-9, AMP, 3.e-9],
@@ -35,28 +35,19 @@ def toy_jacobian(p):
                      [0, 0, 0, 5 * np.exp(5 * dz) * r]])
 
 
-class Toy(Analyze):
-    """Analyze whose theory vector is `toy`."""
-
-    def compute_new_theory_vector(self, _sys_pars, _pars):
-        return toy([_pars['Omega_c'], _pars['A_s'], _pars['wa'], _sys_pars['dz']])
-
-
-class ToyLikelihood:
-    def get_data_vector(self):
-        return np.zeros(4)
-
-
 def build(method='5pt_stencil', keyword=None, bounds=BOUNDS, **fisher):
-    """Toy Analyze; `fisher` goes into the config, `keyword` is its norm_step argument."""
+    """Analyze whose theory vector is `toy`; `fisher` goes into the config, `keyword` is its
+    norm_step argument."""
     name, args = METHODS[method]
     if name == 'derivkit':
         pytest.importorskip('derivkit')
     cfg = dict({'output': 'out', 'fid_output': 'fid', 'derivative_method': name,
                 'derivative_args': dict(args), 'parameters': dict(bounds)}, **fisher)
-    return Toy({'fisher': cfg}, likelihood=ToyLikelihood(), norm_step=keyword,
-               tools=DummyTools({'Omega_c': 0.27, 'A_s': AMP, 'wa': 0.0, 'h': 0.67}),
-               req_params={'dz': 0.0})
+    a = Analyze({'fisher': cfg}, likelihood=DummyLikelihood(), norm_step=keyword,
+                tools=DummyTools({'Omega_c': 0.27, 'A_s': AMP, 'wa': 0.0, 'h': 0.67}),
+                req_params={'dz': 0.0})
+    a.compute_new_theory_vector = lambda s, p: toy([p['Omega_c'], p['A_s'], p['wa'], s['dz']])
+    return a
 
 
 def one_at_a_time(method, steps):
