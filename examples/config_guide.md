@@ -743,13 +743,18 @@ first write it in this format with
 `augur.utils.config_io.write_fisher_to_file(fisher, names, fiducials, fisher_path, fid_path)`,
 where `fiducials` maps each name to its fiducial value.
 
+> **The data must be independent.** Adding Fisher matrices assumes the analyses share no
+> correlated data or noise. Use this functionality appropriately.
+
 ```yaml
 fisher:
     external_fishers:
         - fisher: output/other/fisher.dat
           fiducials: output/other/fiducials.dat
           rename: {Om: Omega_m}                   # optional
-          marginalize: [lens0_bias, lens1_bias]   # optional
+          marginalize: [lens0_bias, lens1_bias]   # optional, or 'nuisance'
+          priors: {lens0_delta_z: 0.002}          # optional
+          extend: false                           # optional
 ```
 
 | Key | Type | Description |
@@ -757,27 +762,46 @@ fisher:
 | `fisher` | `str` | Path to the external Fisher matrix. |
 | `fiducials` | `str` | Path to its parameter file: a line of names, then a line of values. |
 | `rename` | `dict` | Maps external parameter names to this run's names. |
-| `marginalize` | `list` | External parameters, named after renaming, to integrate out before adding. |
+| `marginalize` | `list` or `'nuisance'` | External parameters, named after renaming, to integrate out before adding. `'nuisance'` integrates out all of the external's own parameters (see below). |
+| `priors` | `dict` | Gaussian prior widths on the external's own parameters, which that analysis assumes. They are added before marginalizing. |
+| `extend` | `bool` | Keep external parameters that are not marginalized and not in this run as new parameters: cosmological ones under their own names, the external's own as `{name}_{file name}` (default `false`). |
 
 The same can be done in Python with
-`ao.add_external_fisher(fisher, fiducials, rename=..., marginalize=...)`. The sum is
-`ao.Fij_combined`, also returned by `ao.get_combined_fisher()` and saved to
-`{output}.combined`. It has this run's parameters in this run's order, so `fid_output`
-describes it too. It does not include the Gaussian priors.
+`ao.add_external_fisher(fisher, fiducials, rename=..., marginalize=..., priors=..., extend=...)`.
+The sum is `ao.Fij_combined`, also returned by `ao.get_combined_fisher()`, over the
+parameters `ao.combined_pars`: this run's parameters in this run's order, then any that
+`extend` adds. It is saved to `{output}.combined`, with its parameters and fiducial
+values in `{fid_output}.combined`. It does not include this run's Gaussian priors, and the
+Fisher bias uses it only with `fisher_bias: use_external: true`.
 
-- External parameters are matched to this run's by name, after renaming, and must use
-  the parameters this run reports (`Omega_m` and `S8` when transformed). Any other
-  external parameter must be listed under `marginalize`.
-- Parameters with the same name are treated as the same parameter. A nuisance
-  parameter shared with this run gives a warning; rename it if it is a different one.
-- A warning is given if the fiducial values of shared parameters differ.
-- The analyses are assumed to be independent. A matrix that agrees with one already
-  added, or with this run's, on every parameter they share is rejected as a double
-  count. So are this run's own output and files that already contain priors or other
-  matrices (`.with_priors`, `.priors_only`, `.combined`).
+- Cosmological parameters (the arguments of `pyccl.Cosmology`, `Omega_m`, `S8` and the
+  mu-Sigma modified-gravity parameters) are matched by name, after renaming, whether or not
+  this run varies them. The external must use the basis this run reports (`Omega_m` and
+  `S8` when transformed). A warning is given if fiducial values differ from this run's or
+  another external's.
+- Every other external parameter is the external's own, including one with the name of
+  a nuisance parameter of this run (Augur runs all call theirs `lens0_bias`, etc.). Each
+  must be marginalized over or kept with `extend`. Otherwise, if it has the name of one of
+  this run's nuisance parameters it is treated as that parameter, with a warning; if not,
+  it is an error.
+- Marginalizing without that analysis's own priors can loosen it a lot: with photo-z
+  shift parameters, the w0-wa errors of an LSST-like run double compared with SRD-like
+  photo-z priors. Give those priors under `priors`. Priors on cosmological parameters
+  belong under `gaussian_priors` instead.
+- With `extend`, cosmological parameters this run does not vary (e.g. `n_s`) are added
+  under their own names, so externals that constrain them combine. The external's own
+  parameters are named after the external file, e.g. `lens0_bias` from `desi_fisher.dat`
+  becomes `lens0_bias_desi_fisher`, so they never merge with this run's or another
+  external's. Two external files with the same name cannot both be extended. For this run's parameters the constraints are the same as with
+  `marginalize: nuisance`; `extend` also keeps the external's parameters in the matrix.
+- A matrix that agrees with one already added, or with this run's, on every parameter
+  they share is rejected as a double count. So are this run's own output and files that
+  already contain priors or other matrices (`.with_priors`, `.priors_only`, `.combined`).
 - An external matrix is given zeros for parameters it does not have, meaning it carries
   no information on them. If that analysis held one of them fixed, the combined
   constraints are too optimistic.
+- A matrix that fails `np.allclose(F, F.T, rtol=1e-4)` is rejected; smaller round-off
+  asymmetry is accepted as is.
 
 #### Fisher bias
 
@@ -793,12 +817,20 @@ fisher:
             Omega_c: 0.27
             lens0_bias: 1.3
             lens0_delta_z: 0.01
+        use_priors: false     # optional
+        use_external: false   # optional
 ```
 
 | Key | Type | Description |
 |-----|------|-------------|
 | `biased_dv` | `str` | Path to FITS/ASCII file with column `dv_sys` containing the shifted data vector. If empty, computed internally from `bias_params`. |
 | `bias_params` | `dict` | Shifted parameter values used to compute $\Delta \mathbf{d} = \mathbf{d}_{\mathrm{biased}} - \mathbf{d}_{\mathrm{fid}}$. |
+| `use_priors` | `bool` | Add the Gaussian priors to $F$ (default `false`). Saved to `{fid_output}.biased_params.with_priors`. |
+| `use_external` | `bool` | Add the external Fisher matrices to $F$, treating those analyses as unbiased (default `false`). Parameters they add with `extend` are marginalized over. Saved to `{fid_output}.biased_params.combined`, or `.combined.with_priors` with both. |
+
+By default $F$ is this run's Fisher matrix alone, saved to `{fid_output}.biased_params`.
+`ao.get_fisher_bias(use_priors=..., use_external=...)` overrides the config, and the
+data-vector shift is computed only once, so the variants can be compared cheaply.
 
 #### Output paths
 

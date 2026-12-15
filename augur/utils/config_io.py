@@ -122,7 +122,8 @@ def read_fisher_from_file(fisher_path, fid_path, rename=None):
         raise ValueError(f'rename lists {unused}, which are not parameters in {fid_path}.')
     names = [rename.get(name, name) for name in tab.colnames]
     _check_fisher_shape(fisher, names, fisher_path)
-    if not np.allclose(fisher, fisher.T):
+    # this tolerance is to reflect floating-point noise about values close to zero.
+    if not np.allclose(fisher, fisher.T, rtol=1.e-4):
         raise ValueError(f'{fisher_path} is not symmetric.')
     fiducials = {name: float(tab[col][0]) for name, col in zip(names, tab.colnames)}
     return fisher, names, fiducials
