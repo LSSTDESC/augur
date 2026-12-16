@@ -678,7 +678,7 @@ stepping. A scalar value can also be given as the fiducial.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `step` | `float` or `dict` | `0.01` | Step size for numerical differentiation: one number for every parameter, or a mapping from parameter name to step (see below). |
-| `norm_step` | `bool` | `False` | If `true`, steps are fractions of each parameter's bounds width (max − min), so every varied parameter needs `[min, fiducial, max]`. Not applied to `'derivkit'`. The `norm_step` argument of `Analyze` overrides this. |
+| `norm_step` | `bool` | `False` | If `true`, steps are fractions of each parameter's bounds width (max − min), so every varied parameter needs `[min, fiducial, max]`. With a `step` mapping, each entry is then a fraction too, and Augur warns as a reminder. Not applied to `'derivkit'`. The `norm_step` argument of `Analyze` overrides this. |
 | `derivative_method` | `str` | `'numdifftools'` | Method for numerical derivatives. Options: `'5pt_stencil'`, `'numdifftools'`, `'derivkit'`. |
 | `derivative_args` | `dict` | `{}` | Extra keyword arguments passed to the derivative calculator (used with `'derivkit'`). |
 

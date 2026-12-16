@@ -108,8 +108,8 @@ def test_steps_match_one_parameter_at_a_time(method, norm_step):
     Under norm_step the steps are fractions of the bounds width, except for derivkit."""
     derivkit = METHODS[method][0] == 'derivkit'
     normalized = norm_step and not derivkit
-    warns = pytest.warns(UserWarning, match='not applied to derivkit') if norm_step and derivkit \
-        else nullcontext()
+    match = 'not applied to derivkit' if derivkit else 'fraction of its bounds width'
+    warns = pytest.warns(UserWarning, match=match) if norm_step else nullcontext()
     with warns:
         a = build(method, norm_step=norm_step, step={'wa': 0.005} if normalized else STEP)
         derivs = a.get_derivatives()

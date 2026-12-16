@@ -331,6 +331,9 @@ class Analyze(object):
         step = self.config.get('step', 0.01)
         self.step_size = step if isinstance(step, dict) else float(step)
         self._steps()  # check the step setting now rather than at the first derivative
+        if self.norm_step and isinstance(step, dict) and 'derivkit' not in self.derivative_method:
+            warnings.warn('With norm_step, each `step` entry is a fraction of its bounds width, '
+                          'not an absolute step. Make sure this is your intended behavior.')
 
     def _steps(self, step=None, method=None):
         """
@@ -845,16 +848,6 @@ class Analyze(object):
                     if steps is None:  # per-parameter steps replace derivkit's own spacing
                         kwargs.update(spacing='1%', base_abs=1.e-3)
 
-                # derivkit gives every parameter the same spacing, so it cannot take a step
-                # per parameter directly. With steps h it instead differentiates the rescaled
-                # function g(u) = f(x_here + h * u) at u = 0, with a spacing of 1: the lambda
-                # turns a point u in rescaled units into the physical point x_here + h * u
-                # (parameter j moves by h_j * u_j) and evaluates the theory there. A spacing
-                # of 1 in u_j is therefore a spacing of h_j in parameter j, whatever its
-                # fiducial value, zero included. By the chain rule dg/du_j = h_j * df/dx_j,
-                # so dividing row j by h_j gives the derivative with respect to parameter j.
-                # Without steps, h = 1 and derivkit differentiates f itself at x_here.
-                # norm_step is already off for derivkit, so f takes physical values.
                 if steps is None:
                     h, u0, shift = np.ones(len(x_here)), x_here, 0.
                 else:
@@ -862,10 +855,15 @@ class Analyze(object):
                     kwargs[_derivkit_step_key(kwargs)] = 1.
                 method_here = kwargs.pop('method', 'adaptive')
                 n_workers = kwargs.pop('n_workers', 1)
+                # derivkit does not take per-parameter steps, so we rescale and define g(u)
+                # to differentiate in rescaled physical units. Avoids needing to change
+                # base_abs weirdly for parameter values with different orders of magnitude.
                 calc_kit = CalculusKit(function=lambda u: self.f(shift + h * np.asarray(u),
                                                                  self.var_pars, self.pars_fid,
                                                                  self.req_params),
                                        x0=u0)
+                # By the chain rule, dg/du_j = h_j * df/dx_j,
+                # so we divide each row by h_j to get df/dx_j (scaling back).
                 self.derivatives = calc_kit.jacobian(method=method_here, n_workers=n_workers,
                                                      **kwargs).T / h[:, None]
             else:
