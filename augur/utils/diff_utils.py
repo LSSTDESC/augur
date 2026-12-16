@@ -51,6 +51,9 @@ def five_pt_stencil(f, x0, h=1e-4):
     if not np.isfinite(x0).all():
         raise ValueError("x0 contains non-finite values")
 
+    if h.size not in [1, x0.size]:
+        raise ValueError("h must be a scalar or have the same size as x0")
+
     try:
         # Evaluate function at central point first
         f0 = f(x0)
