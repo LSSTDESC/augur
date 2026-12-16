@@ -1,9 +1,11 @@
 import importlib.util
+import os
 import warnings
 import numpy as np
 import pyccl as ccl
 import pytest
 
+from augur.utils.config_io import read_fisher_from_file, write_fisher_to_file
 from augur.analyze import (Analyze, _sum_mnu, _dsum_dpar, _neutrino_mass_floor,
                            _derivative_probe_drop)
 
@@ -973,3 +975,420 @@ def test_get_fisher_matrix_creates_output_directory(tmp_path):
     a.derivatives = np.zeros((1, 0))
     a.get_fisher_matrix()
     assert out.is_file()
+
+
+def write_augur_fisher(tmp_path, stem, fisher, names, values):
+    """Write a Fisher matrix and parameter file the way get_fisher_matrix does."""
+    fisher_path = str(tmp_path / f'{stem}.dat')
+    fid_path = str(tmp_path / f'{stem}_pars.dat')
+    write_fisher_to_file(fisher, names, dict(zip(names, values)), fisher_path, fid_path)
+    return fisher_path, fid_path
+
+
+def random_fisher(n, seed):
+    m = np.random.default_rng(seed).normal(size=(3 * n, n))
+    return m.T @ m
+
+
+def make_external_analyze(**extra_cfg):
+    # Run parameters: Omega_c, h (cosmology) and lens0_bias (nuisance), in that order.
+    return make_analyze(['Omega_c', 'h', 'lens0_bias'], {'Omega_c': 0.25, 'h': 0.7},
+                        extra_fisher_cfg=extra_cfg, req_params={'lens0_bias': 1.5})
+
+
+def test_external_fisher_is_embedded_by_name(tmp_path):
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 0)
+    F_ext = random_fisher(2, 1)
+    paths = write_augur_fisher(tmp_path, 'ext', F_ext, ['hubble', 'Omega_c'], [0.7, 0.25])
+    a.add_external_fisher(*paths, rename={'hubble': 'h'})
+
+    expected = a.Fij.copy()
+    expected[np.ix_([1, 0], [1, 0])] += F_ext
+    assert np.allclose(a.get_combined_fisher(save_txt=False), expected)
+    assert list(a.external_fishers) == [os.path.realpath(paths[0])]
+
+
+def test_marginalized_external_matches_joint_inversion(tmp_path):
+    # Integrating out a parameter only the external has must give the same covariance
+    # as inverting the joint matrix over all four parameters.
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 2)
+    F_ext = random_fisher(3, 3)
+    paths = write_augur_fisher(tmp_path, 'ext', F_ext, ['Omega_c', 'h', 'ext_bias'],
+                               [0.25, 0.7, 2.0])
+    a.add_external_fisher(*paths, marginalize=['ext_bias'])
+
+    joint = np.zeros((4, 4))
+    joint[:3, :3] += a.Fij
+    joint[np.ix_([0, 1, 3], [0, 1, 3])] += F_ext
+    assert np.allclose(np.linalg.inv(a.get_combined_fisher(save_txt=False)),
+                       np.linalg.inv(joint)[:3, :3])
+
+
+def test_marginalizing_unconstrained_parameter_raises(tmp_path):
+    a = make_external_analyze()
+    paths = write_augur_fisher(tmp_path, 'ext', np.diag([3.0, 2.0, 0.0]),
+                               ['Omega_c', 'h', 'ext_bias'], [0.25, 0.7, 2.0])
+    with pytest.raises(ValueError, match='barely constrains'):
+        a.add_external_fisher(*paths, marginalize=['ext_bias'])
+
+
+def test_external_parameter_missing_from_run_raises(tmp_path):
+    a = make_external_analyze()
+    paths = write_augur_fisher(tmp_path, 'ext', random_fisher(2, 4), ['Omega_c', 'w0'],
+                               [0.25, -1.0])
+    with pytest.raises(ValueError, match='not parameters of this run'):
+        a.add_external_fisher(*paths)
+
+
+def test_external_must_use_the_transformed_basis(tmp_path):
+    a = make_analyze(['Omega_c', 'h'], {'Omega_c': 0.25, 'h': 0.7},
+                     extra_fisher_cfg={'transform_Omega_m': True})
+    old = write_augur_fisher(tmp_path, 'old', random_fisher(2, 5), ['Omega_c', 'h'],
+                             [0.25, 0.7])
+    with pytest.raises(ValueError, match=r"reports \['Omega_m'\] in place of \['Omega_c'\]"):
+        a.add_external_fisher(*old)
+    new = write_augur_fisher(tmp_path, 'new', random_fisher(2, 5), ['Omega_m', 'h'],
+                             [0.25, 0.7])
+    a.add_external_fisher(*new)
+
+
+def test_external_fiducial_mismatch_warns_and_adds(tmp_path):
+    a = make_external_analyze()
+    paths = write_augur_fisher(tmp_path, 'ext', random_fisher(2, 6), ['Omega_c', 'h'],
+                               [0.26, 0.7])
+    with pytest.warns(UserWarning, match='fiducial values differ'):
+        a.add_external_fisher(*paths)
+    assert len(a.external_fishers) == 1
+
+
+def test_same_external_cannot_be_added_twice(tmp_path):
+    a = make_external_analyze()
+    F_ext = random_fisher(3, 7)
+    paths = write_augur_fisher(tmp_path, 'ext', F_ext, ['Omega_c', 'h', 'ext_bias'],
+                               [0.25, 0.7, 2.0])
+    a.add_external_fisher(*paths, marginalize=['ext_bias'])
+    with pytest.raises(ValueError, match='already added'):
+        a.add_external_fisher(*paths, marginalize=['ext_bias'])
+    # A copy elsewhere, with its nuisance parameter renamed, matches on the shared entries.
+    copy = write_augur_fisher(tmp_path, 'copy', F_ext, ['Omega_c', 'h', 'other_bias'],
+                              [0.25, 0.7, 2.0])
+    with pytest.raises(ValueError, match='already added'):
+        a.add_external_fisher(*copy, marginalize=['other_bias'])
+    # A different analysis of the same parameters is accepted.
+    other = write_augur_fisher(tmp_path, 'other', random_fisher(2, 8), ['Omega_c', 'h'],
+                               [0.25, 0.7])
+    a.add_external_fisher(*other)
+    assert len(a.external_fishers) == 2
+
+
+def test_external_matching_this_run_raises(tmp_path):
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 9)
+    paths = write_augur_fisher(tmp_path, 'ext', a.Fij[:2, :2], ['Omega_c', 'h'], [0.25, 0.7])
+    a.add_external_fisher(*paths)
+    with pytest.raises(ValueError, match='matches this run'):
+        a.get_combined_fisher(save_txt=False)
+
+
+def test_own_output_and_prior_files_are_rejected(tmp_path):
+    paths = write_augur_fisher(tmp_path, 'fisher', random_fisher(3, 10),
+                               ['Omega_c', 'h', 'lens0_bias'], [0.25, 0.7, 1.5])
+    a = make_external_analyze(output=paths[0])
+    with pytest.raises(ValueError, match='output of this run'):
+        a.add_external_fisher(*paths)
+    with pytest.raises(ValueError, match='includes priors'):
+        a.add_external_fisher(paths[0] + '.with_priors', paths[1])
+
+
+def test_combined_fisher_excludes_gaussian_priors(tmp_path):
+    a = make_external_analyze(gaussian_priors={'h': 0.1})
+    a.Fij = random_fisher(3, 11)
+    a.add_gaussian_priors(save_txt=False)
+    F_ext = random_fisher(2, 12)
+    paths = write_augur_fisher(tmp_path, 'ext', F_ext, ['Omega_c', 'h'], [0.25, 0.7])
+    a.add_external_fisher(*paths)
+
+    expected = a.Fij.copy()
+    expected[:2, :2] += F_ext
+    assert np.allclose(a.get_combined_fisher(save_txt=False), expected)
+
+
+def test_shared_nuisance_parameter_warns(tmp_path):
+    a = make_external_analyze()
+    paths = write_augur_fisher(tmp_path, 'ext', random_fisher(2, 13), ['h', 'lens0_bias'],
+                               [0.7, 1.5])
+    with pytest.warns(UserWarning, match='lens0_bias'):
+        a.add_external_fisher(*paths)
+
+
+def test_external_fishers_from_config(tmp_path):
+    paths = write_augur_fisher(tmp_path, 'ext', random_fisher(3, 14),
+                               ['Omega_c', 'h', 'ext_bias'], [0.25, 0.7, 2.0])
+    spec = {'fisher': paths[0], 'fiducials': paths[1], 'marginalize': ['ext_bias']}
+    a = make_external_analyze(external_fishers=[spec])
+    assert list(a.external_fishers) == [os.path.realpath(paths[0])]
+
+
+def test_fisher_pars_use_transformed_names():
+    pars = {'Omega_c': 0.25, 'sigma8': 0.8, 'h': 0.7}
+    a = make_analyze(['Omega_c', 'sigma8', 'h'], pars,
+                     extra_fisher_cfg={'transform_Omega_m': True, 'transform_S8': True})
+    assert a.fisher_pars == ['Omega_m', 'S8', 'h']
+    assert list(a.var_pars) == ['Omega_c', 'sigma8', 'h']  # still the varied parameters
+    assert a._fisher_fid_values() == pytest.approx([0.25, a.get_S8(), 0.7])
+
+
+def test_fisher_pars_without_transforms_are_var_pars():
+    a = make_external_analyze()
+    assert a.fisher_pars == ['Omega_c', 'h', 'lens0_bias']
+    assert a._fisher_fid_values() == pytest.approx([0.25, 0.7, 1.5])
+
+
+def test_external_fishers_add_up(tmp_path):
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 0)
+    F_1, F_2 = random_fisher(2, 1), random_fisher(1, 2)
+    a.add_external_fisher(*write_augur_fisher(tmp_path, 'one', F_1, ['Omega_c', 'h'], [0.25, 0.7]))
+    a.add_external_fisher(*write_augur_fisher(tmp_path, 'two', F_2, ['h'], [0.7]))
+
+    expected = a.Fij.copy()
+    expected[:2, :2] += F_1
+    expected[1, 1] += F_2[0, 0]
+    assert np.allclose(a.get_combined_fisher(save_txt=False), expected)
+
+
+class LinearLikelihood:
+    def get_data_vector(self):
+        return np.zeros(4)
+
+    @property
+    def inv_cov(self):
+        return np.diag([1.0, 2.0, 3.0, 4.0])
+
+
+class LinearAnalyze(Analyze):
+    """Theory vector A @ (Omega_c, h, lens0_bias), so the Fisher matrix is A^T C^-1 A."""
+    A = np.array([[1.0, 0.5, 0.0], [0.2, 1.0, 0.3], [0.0, 0.4, 1.0], [0.6, 0.0, 0.7]])
+
+    def compute_new_theory_vector(self, _sys_pars, _pars):
+        return self.A @ [_pars['Omega_c'], _pars['h'], _sys_pars['lens0_bias']]
+
+
+BIAS_PARAMS = {'Omega_c': 0.26, 'lens0_bias': 1.6}
+B_ALONE = np.array([0.01, 0.0, 0.1])
+
+
+def make_linear_analyze(tmp_path, **extra_cfg):
+    """The bias is the shift of Omega_c and lens0_bias, which a linear model recovers exactly.
+
+    Omega_c is shifted too, so that the external Fisher matrix on (Omega_c, h) changes it.
+    """
+    cfg = dict({'var_pars': ['Omega_c', 'h', 'lens0_bias'], 'derivative_method': '5pt_stencil',
+                'output': str(tmp_path / 'out' / 'fisher.dat'),
+                'fid_output': str(tmp_path / 'out' / 'pars.dat'),
+                'fisher_bias': {'bias_params': BIAS_PARAMS}}, **extra_cfg)
+    return LinearAnalyze({'fisher': cfg}, likelihood=LinearLikelihood(),
+                         tools=DummyTools({'Omega_c': 0.25, 'h': 0.7}),
+                         req_params={'lens0_bias': 1.5})
+
+
+def test_saved_fisher_reads_back(tmp_path):
+    a = make_linear_analyze(tmp_path)
+    F = a.get_fisher_matrix(save_txt=True)
+    np.testing.assert_allclose(F, a.A.T @ np.diag([1.0, 2.0, 3.0, 4.0]) @ a.A, rtol=1e-8)
+    F_read, names, fiducials = read_fisher_from_file(a.config['output'], a.config['fid_output'])
+    np.testing.assert_allclose(F_read, F, rtol=1e-14)    # symmetrized on reading
+    assert names == a.fisher_pars
+    assert fiducials == pytest.approx({'Omega_c': 0.25, 'h': 0.7, 'lens0_bias': 1.5})
+
+
+def test_combined_fisher_saved_to_new_directory(tmp_path):
+    a = make_linear_analyze(tmp_path)
+    a.Fij = random_fisher(3, 0)    # nothing written yet, so the output directory is missing
+    a.add_external_fisher(*write_augur_fisher(tmp_path, 'ext', random_fisher(2, 1),
+                                              ['Omega_c', 'h'], [0.25, 0.7]))
+    a.get_combined_fisher(save_txt=True)
+    np.testing.assert_array_equal(np.loadtxt(a.config['output'] + '.combined'), a.Fij_combined)
+    assert read_fisher_from_file(a.config['output'] + '.combined',
+                                 a.config['fid_output'] + '.combined')[1] == a.fisher_pars
+
+
+@pytest.mark.parametrize('flags', [{}, {'use_priors': True}, {'use_external': True},
+                                   {'use_priors': True, 'use_external': True}])
+def test_fisher_bias_priors_and_external_flags(tmp_path, flags):
+    a = make_linear_analyze(tmp_path, gaussian_priors={'lens0_bias': 0.05})
+    F_ext = random_fisher(2, 3)
+    a.add_external_fisher(*write_augur_fisher(tmp_path, 'ext', F_ext, ['Omega_c', 'h'],
+                                              [0.25, 0.7]))
+    F = a.get_fisher_matrix(save_txt=False)
+    # Neither is used by default, and the cached shift must not leak between calls.
+    np.testing.assert_allclose(a.get_fisher_bias(save_txt=False), B_ALONE, atol=1e-10)
+
+    total = F.copy()
+    if flags.get('use_priors'):
+        total[2, 2] += 1 / 0.05**2
+    if flags.get('use_external'):
+        total[:2, :2] += F_ext
+    expected = np.linalg.solve(total, F @ B_ALONE)
+    np.testing.assert_allclose(a.get_fisher_bias(save_txt=False, **flags), expected,
+                               rtol=1e-8, atol=1e-12)
+
+
+def test_fisher_bias_flags_from_config_and_saved_names(tmp_path):
+    a = make_linear_analyze(tmp_path, gaussian_priors={'lens0_bias': 0.05},
+                            transform_Omega_m=True,
+                            fisher_bias={'bias_params': BIAS_PARAMS, 'use_priors': True})
+    a.get_fisher_bias()
+    F = a.Fij_with_gprior
+    np.testing.assert_allclose(a.bi, np.linalg.solve(F, a.Fij @ B_ALONE),
+                               rtol=1e-8, atol=1e-12)
+    saved = np.genfromtxt(a.config['fid_output'] + '.biased_params.with_priors', names=True)
+    assert list(saved.dtype.names) == ['Omega_m', 'h', 'lens0_bias']
+    assert not os.path.exists(a.config['fid_output'] + '.biased_params')
+    a.get_fisher_bias(use_priors=False)     # the argument wins over the config
+    np.testing.assert_allclose(a.bi, B_ALONE, atol=1e-10)
+    assert os.path.exists(a.config['fid_output'] + '.biased_params')
+
+
+def test_fisher_bias_flags_need_something_to_add(tmp_path):
+    a = make_linear_analyze(tmp_path)
+    with pytest.raises(ValueError, match='gaussian_priors'):
+        a.get_fisher_bias(save_txt=False, use_priors=True)
+    with pytest.raises(ValueError, match='external Fisher'):
+        a.get_fisher_bias(save_txt=False, use_external=True)
+
+
+def test_reader_tolerates_round_off_asymmetry(tmp_path):
+    # Asymmetry within rtol=1e-4 is accepted as is; anything larger is rejected.
+    F = np.array([[2.5e6, 1.e3], [1.e3 * (1 + 1.e-5), 3.3e4]])
+    names = ['a', 'b']
+    paths = write_augur_fisher(tmp_path, 'roundoff', F, names, [0.0, 0.0])
+    F_read = read_fisher_from_file(*paths)[0]
+    np.testing.assert_array_equal(F_read, F)
+    F[1, 0] = 1.e3 * (1 + 1.e-3)
+    with pytest.raises(ValueError, match='not symmetric'):
+        read_fisher_from_file(*write_augur_fisher(tmp_path, 'asym', F, names, [0.0, 0.0]))
+
+
+def schur(F, keep):
+    """Marginalize every index not in `keep`."""
+    gone = [i for i in range(len(F)) if i not in keep]
+    return (F[np.ix_(keep, keep)]
+            - F[np.ix_(keep, gone)] @ np.linalg.solve(F[np.ix_(gone, gone)], F[np.ix_(gone, keep)]))
+
+
+def test_external_priors_are_added_before_marginalizing(tmp_path):
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 0)
+    F_ext = random_fisher(2, 1)
+    paths = write_augur_fisher(tmp_path, 'ext', F_ext, ['Omega_c', 'ext_bias'], [0.25, 0.0])
+    a.add_external_fisher(*paths, marginalize=['ext_bias'], priors={'ext_bias': 0.1})
+    expected = a.Fij.copy()
+    expected[0, 0] += schur(F_ext + np.diag([0.0, 100.0]), [0])[0, 0]
+    assert np.allclose(a.get_combined_fisher(save_txt=False), expected)
+
+    b = make_external_analyze()
+    with pytest.raises(ValueError, match='gaussian_priors'):
+        b.add_external_fisher(*paths, marginalize=['ext_bias'], priors={'Omega_c': 0.1})
+    with pytest.raises(ValueError, match='positive'):
+        b.add_external_fisher(*paths, marginalize=['ext_bias'], priors={'ext_bias': 0.0})
+
+
+def test_marginalize_nuisance_integrates_out_all_external_own_parameters(tmp_path):
+    # lens0_bias has the name of this run's nuisance parameter, but is the external's own.
+    F_ext = random_fisher(4, 2)
+    paths = write_augur_fisher(tmp_path, 'ext', F_ext, ['Omega_c', 'h', 'lens0_bias', 'ext_bias'],
+                               [0.25, 0.7, 1.5, 0.0])
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 0)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        a.add_external_fisher(*paths, marginalize='nuisance')
+    expected = a.Fij.copy()
+    expected[:2, :2] += schur(F_ext, [0, 1])
+    assert np.allclose(a.get_combined_fisher(save_txt=False), expected)
+
+
+def test_extend_keeps_own_parameters_with_the_file_name(tmp_path):
+    F_ext = random_fisher(3, 3)
+    paths = write_augur_fisher(tmp_path, 'desi', F_ext, ['Omega_c', 'lens0_bias', 'tau'],
+                               [0.25, 1.4, 0.05])
+    a = make_linear_analyze(tmp_path)
+    a.Fij = random_fisher(3, 0)
+    a.add_external_fisher(*paths, extend=True)
+    F = a.get_combined_fisher(save_txt=True)
+    assert a.combined_pars == ['Omega_c', 'h', 'lens0_bias', 'lens0_bias_desi', 'tau_desi']
+    expected = np.zeros((5, 5))
+    expected[:3, :3] = a.Fij
+    expected[np.ix_([0, 3, 4], [0, 3, 4])] += F_ext
+    assert np.allclose(F, expected)
+    F_read, names, fiducials = read_fisher_from_file(a.config['output'] + '.combined',
+                                                     a.config['fid_output'] + '.combined')
+    assert names == a.combined_pars and fiducials['tau_desi'] == pytest.approx(0.05)
+
+    # For this run's parameters, extending is the same as marginalizing first.
+    b = make_external_analyze()
+    b.Fij = a.Fij
+    b.add_external_fisher(*paths, marginalize='nuisance')
+    np.testing.assert_allclose(np.linalg.inv(F)[:3, :3],
+                               np.linalg.inv(b.get_combined_fisher(save_txt=False)), rtol=1e-10)
+
+    # A second file with the same name would merge its parameters with the first one's.
+    (tmp_path / 'other').mkdir()
+    other = write_augur_fisher(tmp_path / 'other', 'desi', random_fisher(2, 4),
+                               ['h', 'tau'], [0.7, 0.05])
+    with pytest.raises(ValueError, match='different name'):
+        a.add_external_fisher(*other, extend=True)
+
+
+def test_cosmological_parameters_this_run_fixes_are_shared_between_externals(tmp_path):
+    # n_s is not varied by this run, but it is cosmological: externals combine on it.
+    F1, F2 = random_fisher(3, 6), random_fisher(2, 7)
+    p1 = write_augur_fisher(tmp_path, 'one', F1, ['Omega_c', 'n_s', 'b1'], [0.25, 0.96, 1.0])
+    p2 = write_augur_fisher(tmp_path, 'two', F2, ['n_s', 'b1'], [0.97, 1.0])
+    a = make_external_analyze()
+    a.Fij = random_fisher(3, 0)
+    a.add_external_fisher(*p1, extend=True)
+    with pytest.warns(UserWarning, match='n_s'):     # fiducial differs from the first's
+        a.add_external_fisher(*p2, extend=True)
+    F = a.get_combined_fisher(save_txt=False)
+    assert a.combined_pars == ['Omega_c', 'h', 'lens0_bias', 'n_s', 'b1_one', 'b1_two']
+    expected = np.zeros((6, 6))
+    expected[:3, :3] = a.Fij
+    expected[np.ix_([0, 3, 4], [0, 3, 4])] += F1
+    expected[np.ix_([3, 5], [3, 5])] += F2
+    assert np.allclose(F, expected)
+
+    # 'nuisance' leaves n_s, and priors on it are refused.
+    b = make_external_analyze()
+    with pytest.raises(ValueError, match=r"\['n_s'\] are not parameters of this run"):
+        b.add_external_fisher(*p1, marginalize='nuisance')
+    with pytest.raises(ValueError, match='gaussian_priors'):
+        b.add_external_fisher(*p1, marginalize='nuisance', priors={'n_s': 0.01})
+
+
+def test_fisher_bias_with_extended_external(tmp_path):
+    paths = write_augur_fisher(tmp_path, 'ext', random_fisher(3, 5),
+                               ['Omega_c', 'h', 'ext_bias'], [0.25, 0.7, 0.0])
+    a = make_linear_analyze(tmp_path)
+    a.add_external_fisher(*paths, extend=True)
+    b = make_linear_analyze(tmp_path)
+    b.add_external_fisher(*paths, marginalize='nuisance')
+    for c in (a, b):
+        c.get_fisher_matrix(save_txt=False)
+    np.testing.assert_allclose(a.get_fisher_bias(save_txt=False, use_external=True),
+                               b.get_fisher_bias(save_txt=False, use_external=True), rtol=1e-10)
+    assert len(a.bi) == 3
+
+
+def test_external_fishers_from_config_take_priors_and_extend(tmp_path):
+    paths = write_augur_fisher(tmp_path, 'ext', random_fisher(3, 6),
+                               ['Omega_c', 'h', 'ext_bias'], [0.25, 0.7, 0.0])
+    spec = {'fisher': paths[0], 'fiducials': paths[1], 'priors': {'ext_bias': 0.1},
+            'extend': True}
+    a = make_external_analyze(external_fishers=[spec])
+    a.Fij = random_fisher(3, 0)
+    a.get_combined_fisher(save_txt=False)
+    assert a.combined_pars == ['Omega_c', 'h', 'lens0_bias', 'ext_bias_ext']

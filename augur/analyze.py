@@ -1,13 +1,14 @@
+import inspect
 import logging
 import numpy as np
 import pyccl as ccl
 from augur.utils.diff_utils import five_pt_stencil
 from augur import generate
-from augur.utils.config_io import _check_path_exists, parse_config
+from augur.utils.config_io import (_check_path_exists, parse_config, read_fisher_from_file,
+                                   write_fisher_to_file)
 from augur.utils.theory_utils import compute_new_theory_vector
 from astropy.table import Table
 import warnings
-import pandas as pd
 import astropy.table
 import os
 from copy import deepcopy
@@ -15,6 +16,13 @@ from copy import deepcopy
 logger = logging.getLogger(__name__)
 
 mnu_norm = 93.14  # eV
+
+# All possible cosmological parameters
+COSMO_PARAMS = (frozenset(inspect.signature(ccl.Cosmology).parameters)
+                - {'self', 'mass_split', 'transfer_function', 'matter_power_spectrum',
+                   'extra_parameters', 'baryonic_effects', 'mg_parametrization'}) | {
+    'Omega_m', 'S8', 'mg_musigma_mu', 'mg_musigma_sigma', 'mg_musigma_c1', 'mg_musigma_c2',
+    'mg_musigma_lambda0'}
 
 
 def _sum_mnu(m_nu):
@@ -176,6 +184,67 @@ def _derivative_probe_drop(method, step, derivative_args, x0):
     return 2.0 * step
 
 
+def _marginalize(fisher, names, drop):
+    """
+    Integrate parameters out of a Fisher matrix (Schur complement).
+
+    Parameters:
+    -----------
+    fisher : np.ndarray
+        Fisher matrix, in the order of `names`.
+    names : list of str
+        Parameter names.
+    drop : collection of str
+        Names of the parameters to integrate out.
+
+    Returns:
+    --------
+    fisher_marg : np.ndarray
+        Fisher matrix of the remaining parameters, which keep their order.
+    names_marg : list of str
+        Names of the remaining parameters.
+    """
+    keep = [i for i, name in enumerate(names) if name not in drop]
+    gone = [i for i, name in enumerate(names) if name in drop]
+    F_gg, F_kg = fisher[np.ix_(gone, gone)], fisher[np.ix_(keep, gone)]
+    # Judge the conditioning on the correlation-like matrix, so units do not matter.
+    diag = np.sqrt(np.clip(np.diag(F_gg), 0.0, None))
+    if np.any(diag == 0.0) or np.linalg.cond(F_gg / np.outer(diag, diag)) > 1.e10:
+        raise ValueError(f'Cannot marginalize over {[names[i] for i in gone]}: the Fisher '
+                         'matrix barely constrains them. Add priors on them to it first.')
+    marg = fisher[np.ix_(keep, keep)] - F_kg @ np.linalg.solve(F_gg, F_kg.T)
+    return 0.5 * (marg + marg.T), [names[i] for i in keep]
+
+
+def _same_on_common(fisher_a, names_a, fisher_b, names_b, rtol=1.e-6):
+    """
+    Check whether two Fisher matrices agree on every entry of the parameters they share,
+    which means the same analysis would be counted twice.
+
+    Parameters:
+    -----------
+    fisher_a, fisher_b : np.ndarray
+        Fisher matrices, in the order of `names_a` and `names_b`.
+    names_a, names_b : list of str
+        Parameter names.
+    rtol : float
+        Relative tolerance of the comparison.
+
+    Returns:
+    --------
+    same : bool
+        True if they share parameters, and agree on all of those entries, which are
+        not all zero.
+    """
+    common = [name for name in names_a if name in names_b]
+    if len(common) == 0:
+        return False
+    ind_a = [names_a.index(name) for name in common]
+    ind_b = [names_b.index(name) for name in common]
+    sub_a, sub_b = fisher_a[np.ix_(ind_a, ind_a)], fisher_b[np.ix_(ind_b, ind_b)]
+    return bool(np.any(sub_a != 0.0) and np.allclose(sub_a, sub_b, rtol=rtol, atol=0.0))
+
+
 def _derivkit_step_key(derivkit_args):
     """
     Name of derivkit's absolute step argument, which per-parameter steps set.
@@ -260,8 +329,8 @@ class Analyze(object):
         self.x, self.par_bounds, self.gpriors = [], [], []
         self.var_pars = self.derivatives = self.gprior_pars = None
         self.Fij = self.Fij_with_gprior = None
-        self.Fij_df = self.Fij_with_gprior_df = None
-        self.biased_cls = self.bi = self.J = None
+        self.external_fishers, self.Fij_combined, self.combined_pars = {}, None, None
+        self.biased_cls = self.Bj = self.bi = self.J = None
         self.norm = self.derivative_method = self.step_size = None
         self.transform_Omega_m, self.Om = False, None
         self.transform_S8, self.S8 = False, None
@@ -274,11 +343,36 @@ class Analyze(object):
 
         self._unpack_transformations()
         self._unpack_parameters_and_var_pars()
+        self._unpack_fisher_pars()
         self._unpack_gaussian_priors()
         self._unpack_norm_step()
         self._unpack_derivative_method()
         self._validate_neutrino_fiducial()
         self._validate_neutrino_step()
+        self._unpack_external_fishers()
+
+    def _unpack_fisher_pars(self):
+        """
+        Name the parameters that the Fisher matrix and outputs are reported in:
+        `var_pars`, with Omega_m and S8 in place of Omega_c and sigma8 when those
+        transformations are on. `var_pars` keeps the varied parameters, which the
+        theory evaluations and derivatives use.
+        """
+        self.replaced_pars = {}
+        if self.transform_Omega_m:
+            self.replaced_pars['Omega_c'] = 'Omega_m'
+        if self.transform_S8:
+            self.replaced_pars['sigma8'] = 'S8'
+        self.fisher_pars = [self.replaced_pars.get(par, par) for par in (self.var_pars or [])]
+
+    def _unpack_external_fishers(self):
+        """
+        Add the external Fisher matrices listed under `external_fishers`, each given as
+        a dictionary of `add_external_fisher` arguments.
+        """
+        # TODO: load previous Augur runs from their config and saved likelihood products
+        for spec in self.config.get('external_fishers', []):
+            self.add_external_fisher(**spec)
 
     def _unpack_transformations(self):
         """
@@ -651,6 +745,22 @@ class Analyze(object):
             self.S8 = S8
         return self.S8
 
+    def _fisher_fid_values(self):
+        """
+        Fiducial values of `fisher_pars`, as written to `fid_output`.
+
+        Returns:
+        --------
+        values : np.ndarray
+            Fiducial values, in Fisher-matrix order.
+        """
+        values = np.array(self.x, dtype=np.float64)
+        if self.transform_S8 and 'S8' in self.fisher_pars:
+            values[self.fisher_pars.index('S8')] = self.get_S8()
+        if self.transform_Omega_m and 'Omega_m' in self.fisher_pars:
+            values[self.fisher_pars.index('Omega_m')] = self.get_Om()
+        return values
+
     def Jacobian_transform(self):
         """
         Function that returns the Jacobian to transform the basis from:
@@ -942,25 +1052,158 @@ class Analyze(object):
                 np.savetxt(_check_path_exists(self.config['output']+".with_priors"),
                            self.Fij_with_gprior)
 
-        # Build a pandas DataFrame indexed by varied parameters (rows and columns)
-        try:
-            self.Fij_with_gprior_df = pd.DataFrame(self.Fij_with_gprior,
-                                                   index=self.var_pars,
-                                                   columns=self.var_pars
-                                                   )
-        except Exception:
-            # Fallback in case var_pars is None or sizes mismatch
-            self.Fij_with_gprior_df = pd.DataFrame(self.Fij_with_gprior)
         return self.Fij_with_gprior
 
-    def add_external_fisher(self, external_fisher, method=None, save_txt=True):
-        if self.Fij is None:
-            self.get_fisher_matrix(method=method, save_txt=save_txt)
+    def add_external_fisher(self, fisher, fiducials, rename=None, marginalize=(), priors=None,
+                            extend=False):
+        """
+        Add an independent Fisher matrix, saved in Augur's output format, to this run's.
+        The sum is `Fij_combined`, which has no Gaussian priors of this run.
 
-        # external fisher is a path to an augur-like setup or a pandas datafram
-        # if it is a dataframe, then we read it in and add it directly
-        # if not, we need a helper to read in the text files into a dataframe object to then sum.
-        raise NotImplementedError("External fisher addition not yet implemented.")
+        Cosmological parameters (`COSMO_PARAMS`) are matched by name, after renaming, with
+        this run's and other externals', and a warning is given if their fiducial values
+        differ. Every other external parameter is the external's own: it must be
+        marginalized over, kept with `extend`, or, if it has the name of a nuisance
+        parameter of this run, it is treated as that parameter (with a warning). A matrix
+        that agrees with one already added, or with this run's, on every parameter they
+        share is rejected, so that no analysis is counted twice. The data of the analyses
+        are assumed to be independent.
+
+        Parameters:
+        -----------
+        fisher : str
+            Path to the external Fisher matrix, as written to `fisher: output`.
+        fiducials : str
+            Path to its parameter file, as written to `fisher: fid_output`.
+        rename : dict, optional
+            Maps external parameter names to this run's names.
+        marginalize : list of str or 'nuisance', optional
+            External parameters, named after renaming, to integrate out before adding.
+            'nuisance' integrates out all of the external's own parameters.
+        priors : dict, optional
+            Gaussian prior widths on the external's own parameters, which that analysis
+            assumes; added before marginalizing. Priors on cosmological parameters belong
+            under `gaussian_priors`.
+        extend : bool, optional
+            If `True`, external parameters that are not marginalized and not in this run are
+            added to the combined matrix after this run's. Cosmological ones keep their
+            names, so externals that share them combine; the external's own are named
+            `{name}_{file name}`, e.g. `lens0_bias_desi_fisher`, so they never merge.
+        """
+        path = os.path.realpath(fisher)
+        if 'output' in self.config and path == os.path.realpath(self.config['output']):
+            raise ValueError(f'{fisher} is the output of this run.')
+        if path.endswith(('.with_priors', '.priors_only', '.combined')):
+            raise ValueError(f'{fisher} includes priors or other external Fisher matrices. '
+                             'Add the Fisher matrix without them instead.')
+        F_ext, ext_names, ext_fid = read_fisher_from_file(fisher, fiducials, rename)
+        for other, ext in self.external_fishers.items():
+            if _same_on_common(F_ext, ext_names, ext['fisher'], ext['names']):
+                raise ValueError(f'{fisher} matches {other}, which was already added, on '
+                                 'every parameter they share.')
+
+        names = self.fisher_pars
+        own = [name for name in ext_names if name not in COSMO_PARAMS]
+        if isinstance(marginalize, str):
+            marginalize = own if marginalize == 'nuisance' else [marginalize]
+        missing = sorted(set(marginalize) - set(ext_names))
+        if missing:
+            raise ValueError(f'Cannot marginalize over {missing}: they are not parameters '
+                             f'in {fiducials}.')
+        priors = priors or {}
+        not_own = sorted(set(priors) - set(own))
+        if not_own:
+            raise ValueError(f'{fisher}: priors are for the external\'s own parameters, not '
+                             f'{not_own}. Put priors on cosmological parameters under '
+                             '`gaussian_priors`.')
+        F_marg, marg_names = F_ext.copy(), ext_names
+        for name, width in priors.items():
+            if float(width) <= 0:
+                raise ValueError(f'{fisher}: the prior width of {name} must be positive.')
+            F_marg[ext_names.index(name), ext_names.index(name)] += 1.0 / float(width)**2
+        if len(marginalize) > 0:
+            F_marg, marg_names = _marginalize(F_marg, ext_names, set(marginalize))
+
+        if extend:
+            stem = os.path.splitext(os.path.basename(fisher))[0]
+            new = {name: f'{name}_{stem}' for name in marg_names if name in own}
+            taken = [x for x in new.values()
+                     if x in names or any(x in e['kept'] for e in self.external_fishers.values())]
+            if taken:
+                raise ValueError(f'{fisher}: {taken} are already parameters of the combined '
+                                 'matrix; give the external file a different name.')
+            kept = [new.get(name, name) for name in marg_names]
+        else:
+            kept = marg_names
+            # TODO: convert external Fishers in another basis (Omega_m vs Omega_c, S8 vs
+            # sigma8) with a Jacobian. Need fiducial values. Currently, users have the option
+            # either to extend the Fisher matrix with its parameters or marginalize them out.
+            unknown = [name for name in kept if name not in names]
+            if unknown:
+                moved = {n: self.replaced_pars[n] for n in unknown if n in self.replaced_pars}
+                raise ValueError(f'{fisher}: {unknown} are not parameters of this run. Rename '
+                                 'them to match, list them under marginalize, or use extend.' +
+                                 (f' This run reports {list(moved.values())} in place of '
+                                  f'{list(moved)}.' if moved else ''))
+            shared = [name for name in kept if name in own]
+            if shared:
+                warnings.warn(f'{fisher} shares the nuisance parameters {shared} with this run, '
+                              'so they are treated as the same parameters. Use extend or '
+                              'marginalize if not.')
+        fid = dict(zip(names, self._fisher_fid_values()))
+        for ext in self.external_fishers.values():
+            fid.update({k: v for k, v in ext['fiducials'].items() if k not in fid})
+        mismatched = {k: (ext_fid[n], fid[k]) for k, n in zip(kept, marg_names) if k in fid
+                      and not np.isclose(ext_fid[n], fid[k], rtol=1.e-4, atol=1.e-8)}
+        if mismatched:
+            warnings.warn(f'{fisher}: fiducial values differ (this external, combined): '
+                          f'{mismatched}. Adding it anyway.')
+
+        self.external_fishers[path] = {'names': ext_names, 'fisher': F_ext, 'kept': kept,
+                                       'kept_fisher': F_marg,
+                                       'fiducials': {k: ext_fid[n]
+                                                     for k, n in zip(kept, marg_names)}}
+        self.Fij_combined = None
+        logger.info('Added the external Fisher matrix %s', fisher)
+
+    def get_combined_fisher(self, save_txt=True):
+        """
+        Sum of this run's Fisher matrix and every external one added with
+        `add_external_fisher`. Gaussian priors are not included.
+
+        Parameters:
+        -----------
+        save_txt : bool
+            If `True`, saves the combined matrix to `{output}.combined` and its parameters to
+            `{fid_output}.combined`.
+
+        Returns:
+        --------
+        Fij_combined : np.ndarray
+            Combined Fisher matrix over `combined_pars`: this run's parameters, then those
+            the external matrices add with `extend`.
+        """
+        if self.Fij is None:
+            self.get_fisher_matrix(save_txt=save_txt)
+        if self.Fij_combined is None:
+            for path, ext in self.external_fishers.items():
+                if _same_on_common(ext['fisher'], ext['names'], self.Fij, self.fisher_pars):
+                    raise ValueError(f'{path} matches this run on every parameter they share.')
+            fid = dict(zip(self.fisher_pars, self._fisher_fid_values()))
+            for ext in self.external_fishers.values():
+                fid.update({k: v for k, v in ext['fiducials'].items() if k not in fid})
+            self.combined_pars = list(fid)
+            n = len(self.Fij)
+            self.Fij_combined = np.zeros((len(fid), len(fid)))
+            self.Fij_combined[:n, :n] = self.Fij
+            for ext in self.external_fishers.values():
+                ind = [self.combined_pars.index(name) for name in ext['kept']]
+                self.Fij_combined[np.ix_(ind, ind)] += ext['kept_fisher']
+            if save_txt:
+                write_fisher_to_file(self.Fij_combined, self.combined_pars, fid,
+                                     _check_path_exists(self.config['output'] + '.combined'),
+                                     _check_path_exists(self.config['fid_output'] + '.combined'))
+        return self.Fij_combined
 
     def get_fisher_matrix(self, method=None, save_txt=True, **kwargs):
         """
@@ -994,32 +1237,11 @@ class Analyze(object):
             J = self.Jacobian_transform()
             self.Fij = J.T @ self.Fij @ J
 
-            # Build a pandas DataFrame indexed by varied parameters (rows and columns)
-            try:
-                self.Fij_df = pd.DataFrame(self.Fij, index=self.var_pars, columns=self.var_pars)
-            except Exception:
-                # Fallback in case var_pars is None or sizes mismatch
-                self.Fij_df = pd.DataFrame(self.Fij)
-
-            save_vals = deepcopy(self.x.T)
-            save_names = deepcopy(self.var_pars)
-
-            if self.transform_S8:
-                # swap sigma8 with S8
-                ind_sigma8 = np.where(np.array(self.var_pars) == 'sigma8')[0][0]
-                save_vals[ind_sigma8] = self.get_S8()
-                save_names[ind_sigma8] = 'S8'
-            if self.transform_Omega_m:
-                # swap Omega_c with Omega_m
-                ind_c = np.where(np.array(self.var_pars) == 'Omega_c')[0][0]
-                save_vals[ind_c] = self.get_Om()
-                save_names[ind_c] = 'Omega_m'
-
             if save_txt:
-                np.savetxt(_check_path_exists(self.config['output']), self.Fij)
-                tab_out = Table(save_vals, names=save_names)
-                tab_out.write(_check_path_exists(self.config['fid_output']),
-                              format='ascii', overwrite=True)
+                fid_values = dict(zip(self.fisher_pars, self._fisher_fid_values()))
+                write_fisher_to_file(self.Fij, self.fisher_pars, fid_values,
+                                     _check_path_exists(self.config['output']),
+                                     _check_path_exists(self.config['fid_output']))
                 fid = self.f(self.x, self.var_pars, self.pars_fid, self.req_params)
                 np.savetxt(_check_path_exists(self.config['output']+".theory_vector"), fid)
                 np.savetxt(_check_path_exists(self.config['output']+".derivatives"),
@@ -1027,16 +1249,21 @@ class Analyze(object):
         if self.gprior_pars is not None:
             logger.info('adding priors')
             self.add_gaussian_priors(save_txt=save_txt)
+        if self.external_fishers:
+            self.get_combined_fisher(save_txt=save_txt)
 
         return self.Fij
 
-    def get_fisher_bias(self, force=False, method=None, save_txt=True, use_fid=False):
+    def get_fisher_bias(self, force=False, method=None, save_txt=True, use_fid=False,
+                        use_priors=None, use_external=None):
         """
         Compute Fisher bias following the generalized Amara formalism
         More details in Bianca's thesis and the note here:
         https://github.com/LSSTDESC/augur/blob/note_bianca/note/main.tex
 
-        This method always computes the bias using the Fisher matrix without priors, self.Fij.
+        By default the bias uses this run's Fisher matrix alone, self.Fij. `use_priors` adds
+        the Gaussian priors and `use_external` the external Fisher matrices, which are
+        taken to be unbiased.
 
         The sign convention follows the note linked above, <theta_{i} - theta_{i}^{ref}> = bi,
         where theta_{i} are the parameters of interest and theta_{i}^{ref} are the reference
@@ -1067,17 +1294,33 @@ class Analyze(object):
             If `True`, the bias will be calculated with respect to the fiducial theory vector
             instead of the theory vector evaluated at the pivot point. This can be useful if the
             pivot point is.
+        use_priors : bool, optional
+            If `True`, adds the Gaussian priors to the Fisher matrix used for the bias. Defaults
+            to `fisher_bias: use_priors` in the config, else `False`. The bias is saved to
+            `{fid_output}.biased_params.with_priors`.
+        use_external : bool, optional
+            If `True`, adds the external Fisher matrices to the Fisher matrix used for the bias.
+            Defaults to `fisher_bias: use_external` in the config, else `False`. The bias is
+            saved to `{fid_output}.biased_params.combined`.
         """
+        bias_cfg = self.config.get('fisher_bias', {})
+        use_priors = bias_cfg.get('use_priors', False) if use_priors is None else use_priors
+        use_external = bias_cfg.get('use_external', False) if use_external is None \
+            else use_external
+        if use_priors and self.gprior_pars is None:
+            raise ValueError('use_priors needs `gaussian_priors` in the config.')
+        if use_external and not self.external_fishers:
+            raise ValueError('use_external needs external Fisher matrices; add them with '
+                             '`external_fishers` or add_external_fisher.')
+
         if self.derivatives is None:
             self.get_derivatives(force=force, method=method)
 
         if self.Fij is None:
             self.get_fisher_matrix(method=method, save_txt=save_txt)
 
-        if self.bi is not None:
-            return self.bi
-
-        else:
+        # The data-vector shift is computed once; only the Fisher matrix changes between calls.
+        if self.Bj is None:
             _calculate_biased_cls = True
 
             # Try to read the biased data vector
@@ -1142,28 +1385,30 @@ class Analyze(object):
                                                                     donorm=False)
             J = self.Jacobian_transform()
             # transform to new basis
-            Bj = J.T @ np.einsum('l, lm, jm', self.biased_cls, self.lk.inv_cov, self.derivatives)
-            # Fisher already in new basis.
-            bi = np.einsum('ij, j', np.linalg.inv(self.Fij), Bj)
-            self.bi = bi
+            self.Bj = J.T @ np.einsum('l, lm, jm', self.biased_cls, self.lk.inv_cov,
+                                      self.derivatives)
 
-            save_names = deepcopy(self.var_pars)
+        # Fisher already in new basis. The external matrices are taken to be unbiased, and any
+        # parameters they add are marginalized over.
+        n = len(self.Fij)
+        fisher, suffix = self.Fij, ''
+        if use_external:
+            fisher, suffix = self.get_combined_fisher(save_txt=False), '.combined'
+        if use_priors:
+            fisher = fisher.copy()
+            fisher[:n, :n] += self.add_gaussian_priors(save_txt=False) - self.Fij
+            suffix += '.with_priors'
+        shift = np.zeros(len(fisher))
+        shift[:n] = self.Bj
+        self.bi = np.einsum('ij, j', np.linalg.inv(fisher), shift)[:n]
 
-            if self.transform_S8:
-                # swap sigma8 with S8
-                ind_sigma8 = np.where(np.array(self.var_pars) == 'sigma8')[0][0]
-                save_names[ind_sigma8] = 'S8'
-            if self.transform_Omega_m:
-                # swap Omega_c with Omega_m
-                ind_c = np.where(np.array(self.var_pars) == 'Omega_c')[0][0]
-                save_names[ind_c] = 'Omega_m'
-            if save_txt:
-                tab_out = Table(self.bi, names=save_names)
-                tab_out.write(_check_path_exists(self.config['fid_output']+".biased_params"),
-                              format='ascii', overwrite=True)
-                np.savetxt(_check_path_exists(self.config['output']+".theory_vector_biased"),
-                           self.biased_cls)
-            return self.bi
+        if save_txt:
+            tab_out = Table(self.bi, names=self.fisher_pars)
+            tab_out.write(_check_path_exists(self.config['fid_output'] + '.biased_params' + suffix),
+                          format='ascii', overwrite=True)
+            np.savetxt(_check_path_exists(self.config['output']+".theory_vector_biased"),
+                       self.biased_cls)
+        return self.bi
 
     def compute_new_theory_vector(self, _sys_pars, _pars):
         """
